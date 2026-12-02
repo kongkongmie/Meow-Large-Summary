@@ -6,7 +6,7 @@
 
 ## 安装
 
-仓库地址：<https://github.com/AYUUKI-K/Meow-Large-Summary>。在 SillyTavern 的“扩展”页面使用“安装扩展”并粘贴该仓库 URL。扩展后续版本可在 SillyTavern 页面检查，由用户选择是否更新。
+仓库地址：<https://github.com/kongkongmie/meow-large-summary>。在 SillyTavern 的“扩展”页面使用“安装扩展”并粘贴该仓库 URL。扩展后续版本可在 SillyTavern 页面检查，由用户选择是否更新。
 
 ## 使用
 

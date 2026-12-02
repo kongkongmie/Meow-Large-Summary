@@ -37,5 +37,5 @@ SillyTavern（ST）扩展：把较早的聊天楼层整理成一份总结，存�
 2. 小步改，优先复用已有函数，不为一处用途新建抽象。行为变化必须配回归测试（`tests/regression.mjs` 的 `fixture()`；只看最终注入什么就用 `litUids(f)`）。
 3. `npm test` 全过；动了界面就用 `npm run smoke` 在 390px 和桌面宽度各看一次。
 4. 版本号写在 `manifest.json` 和 `index.js` 的 `EXTENSION_VERSION` 两处：修 bug 动第三位，新功能或行为变化动第二位。`CHANGELOG.md` 顶部加一节，写给用户看的话。
-5. 提交说明一句话说清改了什么，正文写为什么。用户从 GitHub `main` 更新（酒馆扩展管理或蓝图的「检测与安装更新」），所以**推送就等于发布**：推送前要有明确授权。
+5. 仓库：`origin` = 蓝图维护版 `github.com/kongkongmie/meow-large-summary`（2026-12-02 起和原项目分开维护，蓝图只认这个仓库）；`upstream` = 原项目 `AYUUKI-K/Meow-Large-Summary`，只拉取参考，不往那边推。提交说明一句话说清改了什么，正文写为什么。用户从 GitHub `main` 更新（酒馆扩展管理或蓝图的「检测与安装更新」），所以**推送就等于发布**：推送前要有明确授权。
 6. 换行由 `.gitattributes` 统一（`* text=auto`）；Windows 上的克隆用 `core.autocrlf=true`、`core.filemode=false`，否则会出现整仓的假修改或权限位变化。

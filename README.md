@@ -24,12 +24,12 @@ meow 系列的 SillyTavern 长聊天记忆插件。聊天变长时，把已经�
 2. 粘贴下面的仓库地址，完成安装后刷新页面：
 
    ```text
-   https://github.com/AYUUKI-K/Meow-Large-Summary
+   https://github.com/kongkongmie/meow-large-summary
    ```
 
 3. 在扩展列表展开 **喵喵大总结**，或点击悬浮入口打开面板。
 
-旧地址 `Mewo-Large-Summary` 仍由 GitHub 重定向。已有用户可在插件里点击“检查更新”，完成后会自动刷新。
+这是蓝图维护版（@KKM 维护，从 1.8.2 起和原项目 [AYUUKI-K/Meow-Large-Summary](https://github.com/AYUUKI-K/Meow-Large-Summary) 分开维护）。从原项目装过的：用蓝图的会自动换到这里；不用蓝图的，在扩展管理里删掉旧的再用上面的地址装一次，设置和已有总结都会保留。之后在插件里点击“检查更新”即可，完成后会自动刷新。
 
 如果旧安装报 `refusing to merge unrelated histories`，它的 Git 历史与当前主线已经分开。能使用 Git 的用户可在**已安装的喵喵大总结插件目录**中运行 `git status --short --branch`。确认当前分支是 `main` 且没有本地文件改动后，依次运行以下命令。旧版本保存在备份分支，扩展目录、聊天和世界书继续沿用。
 
