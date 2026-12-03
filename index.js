@@ -20,7 +20,7 @@ import { createSummaryJobStore, generateSummaryJob, summaryConnectionSignature }
 
 const MODULE_NAME = 'auto_large_summary';
 const ENTRY_MARKER = 'auto_large_summary';
-const EXTENSION_VERSION = '2.0.0';
+const EXTENSION_VERSION = '2.0.1';
 const SECONDARY_MAX_TOKENS = 65536;
 const SUMMARY_INJECTION_ID = 'meow_large_summary_instruction';
 // 2.0: the saved memory is injected by the extension itself (no world book).
@@ -268,7 +268,7 @@ async function discardSummaryProgress(archiveId, expectedJob) {
                 && entryMetadata(item)?.cardKey === archive.cardKey) ?? null;
             reconcileArchiveMetadata(archive, entry);
             currentSummaryEntry = entry;
-            await context.saveMetadata?.();
+            await saveChatMetadata(context);
         }
         if (getContext()?.chat !== context.chat || getContext()?.chatMetadata?.[MODULE_NAME] !== archive
             || STORE_NAME !== bookName || !settings.enabled) throw new Error('聊天或设置已变化，请重新确认。');
@@ -494,12 +494,12 @@ async function refreshVisibilityTokens(context, revision = visibilityRefreshRevi
         if (archive) archive.lastPromptTokens = count;
         if (afterSummary && archive) {
             reportSummaryTokenCount(archive, count);
-            await context.saveMetadata?.();
+            await saveChatMetadata(context);
         } else {
             if (archive?.summaryStillOverThreshold && count < Math.max(1, Number(settings.threshold) || DEFAULT_SETTINGS.threshold)) {
                 archive.summaryStillOverThreshold = false;
                 archive.autoTriggerArmed = true;
-                await context.saveMetadata?.();
+                await saveChatMetadata(context);
             }
             if (currentRequest()) setStatus(`最近一次上下文计数：${count.toLocaleString()} token。`);
         }
@@ -554,7 +554,7 @@ function applyEnabledState(value) {
         const archive = context?.chatMetadata?.[MODULE_NAME];
         if (archive) {
             archive.visibilityEpoch = `${randomId()}-${++operationSequence}`;
-            context.saveMetadataDebounced?.();
+            saveChatMetadataSoon(context);
         }
         stopPluginWork();
         void scheduleDisabledCleanup();
@@ -1375,9 +1375,41 @@ function getCharacterAndChat(context = getContext()) {
     };
 }
 
+// 2.0.1: ST opens a chat by clearing the chat and its metadata, then
+// downloading the file; every successful load stamps `integrity`. While both
+// are empty the chat is still loading, and a save from here would send the
+// server an empty shell with no integrity, which overwrites the whole chat
+// file (seen with a 4.78 MB chat on a slow cloud tavern, auto-load on start).
+function chatStillLoading(context = getContext()) {
+    return !context?.chatMetadata?.integrity && !(context?.chat?.length > 0);
+}
+
+// Every chat-metadata save goes through here. The check reads the live
+// context: an await before the save may have let the user open another chat.
+async function saveChatMetadata(context = getContext()) {
+    if (chatStillLoading(getContext())) {
+        throw new Error('聊天还在加载中，为免把聊天记录覆盖成空的，这次没有保存。等聊天加载完会自动重试。');
+    }
+    await context?.saveMetadata?.();
+}
+
+// ST's own debounced save only checks the character, not a chat still loading.
+let metadataSaveTimer = null;
+function saveChatMetadataSoon(context = getContext()) {
+    const chatId = context?.chatId;
+    clearTimeout(metadataSaveTimer);
+    metadataSaveTimer = setTimeout(() => {
+        metadataSaveTimer = null;
+        const live = getContext();
+        if (!live || live.chatId !== chatId || chatStillLoading(live)) return;
+        Promise.resolve(live.saveMetadata?.()).catch(error => console.warn('[喵喵大总结] 聊天状态保存失败：', error));
+    }, 1000);
+}
+
 async function ensureArchive(context = getContext()) {
     const current = getCharacterAndChat(context);
-    if (!current) return null;
+    // Still downloading: nothing here describes this chat yet. CHAT_CHANGED follows the load.
+    if (!current || chatStillLoading(context)) return null;
     const metadata = context.chatMetadata ?? (context.chatMetadata = {});
     if (!metadata[MODULE_NAME] || typeof metadata[MODULE_NAME] !== 'object') {
         metadata[MODULE_NAME] = {};
@@ -1435,7 +1467,7 @@ async function ensureArchive(context = getContext()) {
     archive.chatId = current.chatId;
     archive.chatName = current.chatName;
     if (changed) {
-        await context.saveMetadata?.();
+        await saveChatMetadata(context);
     }
     return { ...current, archive };
 }
@@ -1677,7 +1709,7 @@ async function restoreMemoryBackup() {
         delete archiveInfo.archive.memoryLost;
         reconcileArchiveMetadata(archiveInfo.archive, saved.entries[uid]);
         currentSummaryEntry = saved.entries[uid];
-        await context.saveMetadata?.();
+        await saveChatMetadata(context);
         const done = '已从聊天存档恢复总结，可以继续聊天了。';
         setStatus(done);
         notify('success', done);
@@ -1700,7 +1732,7 @@ async function acceptMemoryLoss() {
     if (!archive?.memoryLost || sendLockDepth) return;
     if (!window.confirm('不恢复丢失的总结，直接继续聊天？之后的总结只处理还能看到的楼层，被隐藏的原文可以随时在首页恢复。')) return;
     delete archive.memoryLost;
-    await context.saveMetadata?.();
+    await saveChatMetadata(context);
     setStatus('已放弃丢失的总结，可以继续聊天。');
     syncActionState();
 }
@@ -1867,7 +1899,7 @@ async function initializeBranchArchive(context, archiveInfo, data) {
     archiveInfo.archive.lastSummarizedThrough = last?.coveredTo ?? -1;
     archiveInfo.archive.sourceEnd = last?.sourceEnd ?? null;
     archiveInfo.archive.round = last?.round ?? 0;
-    try { await context.saveMetadata?.(); }
+    try { await saveChatMetadata(context); }
     catch (error) { branch.pending = true; throw error; }
 }
 
@@ -1939,7 +1971,7 @@ async function carrySummary(entry, { intoCurrent = false } = {}) {
             }
             if (!window.confirm(`将“${fromChat}”的已保存总结导入“${source.chatName}”？`)) return;
             context.chatMetadata[MODULE_NAME].pendingContinuation = pendingContinuation;
-            await context.saveMetadata();
+            await saveChatMetadata(context);
             chatName = source.chatId;
         } else {
             chatName = await createContinuationChat(context, source, pendingContinuation);
@@ -2166,7 +2198,7 @@ async function prepareArchiveEntries(archiveId, { reconcileCursor = false, bookD
         const archive = context.chatMetadata?.[MODULE_NAME];
         if (current && archive?.archiveId === archiveId) {
             const reconciled = reconcileArchiveMetadata(archive, latest);
-            if (backupMemory(archive, latest) || reconciled) await context.saveMetadata?.();
+            if (backupMemory(archive, latest) || reconciled) await saveChatMetadata(context);
         }
     }
     return true;
@@ -2257,7 +2289,7 @@ async function retainCurrentMemory() {
             end, digest: historyDigest(context.chat, end),
         };
         updateSourceReview(archive, context.chat);
-        await context.saveMetadata();
+        await saveChatMetadata(context);
         if (getContext()?.chatMetadata?.[MODULE_NAME] !== archive || !sourceChangeAccepted(context.chat, archive)) return false;
         setStatus('已选择保留现有总结继续使用，本次未调用模型、未修改消息可见状态。');
         notify('success', '已保留现有总结；本次原文变更不再强制要求更新记忆。');
@@ -2392,7 +2424,7 @@ async function restoreOrphanedMessages() {
         delete archive.memoryLost;
         reconcileDeletedMemory(archive, null);
         currentSummaryEntry = entry ?? null;
-        await context.saveMetadata?.();
+        await saveChatMetadata(context);
         check();
         const done = `已恢复 ${restored} 条原文。现在可以点「立即总结」。`;
         setStatus(done);
@@ -2474,7 +2506,7 @@ async function recoverLatestSummary(action) {
                 summaryStillOverThreshold: false, undoAtLength: context.chat.length });
             if (archiveInfo.archive.branch) archiveInfo.archive.branch.needsRebuild = journal.previous.branchNeedsRebuild;
             backupMemory(archiveInfo.archive, saved);
-            await context.saveMetadata?.();
+            await saveChatMetadata(context);
             currentSummaryEntry = saved;
             refreshSourceValidity();
             setStatus('已撤销最近一次总结，历史正文保留。需要原文时可恢复本轮隐藏的消息。');
@@ -2491,7 +2523,7 @@ async function recoverLatestSummary(action) {
                 rememberSummaryHides(context, archiveInfo.archive, journal);
                 reconcileArchiveMetadata(archiveInfo.archive, entry);
                 archiveInfo.archive.autoTriggerArmed = false;
-                await context.saveMetadata?.();
+                await saveChatMetadata(context);
                 check();
             }
             await updateSavedOperation(context, archiveInfo, journal.id, target => {
@@ -2514,7 +2546,7 @@ async function recoverLatestSummary(action) {
         updateTaskStage(summaryWasCancelled() ? 'cancelled' : 'failed');
         if (combined && undoAttempted && !undoCommitted && isSameArchive(getContext(), archiveInfo, context.characterId)) {
             archiveInfo.archive.pendingSummarySave = true;
-            context.saveMetadataDebounced?.();
+            saveChatMetadataSoon(context);
         }
         const message = combined && undoCommitted ? `总结已撤销，原文恢复未完成：${error.message}。可继续恢复本次原文。`
             : combined && undoAttempted ? `撤销结果尚未确认，未继续恢复原文：${error.message}。请刷新存档状态后重试。` : error.message;
@@ -2750,7 +2782,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
                     const archive = live.chatMetadata?.[MODULE_NAME];
                     if (archive) {
                         archive.autoTriggerArmed = true;
-                        await live.saveMetadata?.();
+                        await saveChatMetadata(live);
                     }
                 } else {
                     queueArchiveRetry(context.chatMetadata?.[MODULE_NAME]?.archiveId);
@@ -2790,7 +2822,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         if (summarySourceChanged(context.chat, entryMetadata(beforeEntry)) && !sourceChangeAccepted(context.chat,
             { ...entryMetadata(beforeEntry), sourceChangeAcknowledgement: archiveInfo.archive.sourceChangeAcknowledgement })) {
             archiveInfo.archive.sourceChanged = true;
-            context.saveMetadataDebounced?.();
+            saveChatMetadataSoon(context);
         }
         if (operation !== 'rebuild' && archiveInfo.archive.sourceChanged) {
             throw new Error('已有总结对应的原文已改变，请先选择更新记忆或保留现有总结；旧总结与原文保持不变。');
@@ -2824,7 +2856,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
             setStatus(message);
             if (!manual) {
                 archiveInfo.archive.autoTriggerArmed = true;
-                await context.saveMetadata?.();
+                await saveChatMetadata(context);
             }
             if (manual) notify('info', message);
             return;
@@ -2877,7 +2909,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
             const currentArchive = latestContext.chatMetadata?.[MODULE_NAME];
             if (currentArchive) {
                 currentArchive.autoTriggerArmed = true;
-                await latestContext.saveMetadata?.();
+                await saveChatMetadata(latestContext);
             }
             notify('warning', '生成期间旧楼层发生变化，这次结果未保存也未隐藏楼层。', '喵喵大总结');
             return;
@@ -2992,7 +3024,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         if (operation === 'rebuild' && currentArchive.branch) currentArchive.branch.needsRebuild = false;
         currentArchive.worldBookName = STORE_NAME;
         backupMemory(currentArchive, persistedEntry);
-        await latestContext.saveMetadata?.();
+        await saveChatMetadata(latestContext);
         if (settings.pendingRetries.includes(archiveInfo.archive.archiveId)) {
             settings.pendingRetries = settings.pendingRetries.filter(id => id !== archiveInfo.archive.archiveId);
             saveSettings();
@@ -3026,7 +3058,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
                 summaryHideInProgress = false;
                 if (isSameArchive(getContext(), archiveInfo, context.characterId) && journal.manualEpoch === (currentArchive.visibilityEpoch ?? '')) {
                     rememberSummaryHides(liveContext, currentArchive, journal);
-                    if (result?.isError || !result) liveContext.saveMetadataDebounced?.();
+                    if (result?.isError || !result) saveChatMetadataSoon(liveContext);
                 }
             }
             assertSummaryActive();
@@ -3040,7 +3072,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
             savedOperation.result = { newHidden: journal.changes.length, keptVisible: liveContext.chat.filter(message => message && !message.is_system).length };
         });
         currentArchive.autoTriggerArmed = false;
-        await liveContext.saveMetadata?.();
+        await saveChatMetadata(liveContext);
         updateTaskStage('complete');
         let completion = summaryResultText(entryMetadata(currentSummaryEntry)?.lastOperation);
         const compression = activeRun.compression;
@@ -3062,7 +3094,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
             if (live?.chatId === activeRun.chatId && live?.characterId === activeRun.characterId
                 && live.chatMetadata?.[MODULE_NAME]?.archiveId === activeRun.archiveId) {
                 live.chatMetadata[MODULE_NAME].coverageBlocked = true;
-                live.saveMetadataDebounced?.();
+                saveChatMetadataSoon(live);
             }
         }
         const job = activeRun?.job;
@@ -3102,7 +3134,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
                 && live?.characterId === activeRun?.characterId
                 && (!activeRun?.archiveId || currentArchive.archiveId === activeRun.archiveId)) {
                 currentArchive.autoTriggerArmed = true;
-                live.saveMetadataDebounced?.();
+                saveChatMetadataSoon(live);
             }
         }
     } finally {
@@ -3207,7 +3239,7 @@ async function checkAfterReply(pending) {
         if (count < threshold) {
             archiveInfo.archive.autoTriggerArmed = true;
             archiveInfo.archive.summaryStillOverThreshold = false;
-            await context.saveMetadata?.();
+            await saveChatMetadata(context);
             return;
         }
         if (archiveInfo.archive.summaryStillOverThreshold) {
@@ -3220,7 +3252,7 @@ async function checkAfterReply(pending) {
             return;
         }
         archiveInfo.archive.autoTriggerArmed = false;
-        await context.saveMetadata?.();
+        await saveChatMetadata(context);
         if (!stillEnabled()) return;
         const completed = await runLargeSummary();
         if (completed && stillEnabled() && isSameArchive(getContext(), archiveInfo, context.characterId)) {
@@ -3241,7 +3273,7 @@ async function checkAfterReply(pending) {
                 && operation?.sourceEnd === snapshot.length - 1 && operation?.sourceDigest === countedDigest
                 && getContext().chat.length === snapshot.length && messageRangeMatches(getContext().chat, afterSnapshot);
             reportSummaryTokenCount(archiveInfo.archive, after, comparable ? count : undefined);
-            await getContext().saveMetadata?.();
+            await saveChatMetadata(getContext());
         }
     } catch (error) {
         if (!stillEnabled()) return;
@@ -3326,7 +3358,7 @@ async function readCurrentMemory(context, archiveInfo, book, { reviewSource = fa
         if (!isSameArchive(getContext(), archiveInfo, context.characterId)) return null;
         const pending = archive.pendingContinuation;
         delete archive.pendingContinuation;
-        try { await context.saveMetadata(); }
+        try { await saveChatMetadata(context); }
         catch (error) { archive.pendingContinuation = pending; throw error; }
     }
     const entry = listOwnedEntries(book).find(item => entryMetadata(item)?.archiveId === archive.archiveId
@@ -3336,7 +3368,7 @@ async function readCurrentMemory(context, archiveInfo, book, { reviewSource = fa
     const found = Boolean(entry?.content?.trim());
     // The one-time move has not finished: absence proves nothing yet.
     if (!found && !settings.legacyMigration) {
-        if (changed) await context.saveMetadata?.();
+        if (changed) await saveChatMetadata(context);
         return null;
     }
     const backedUp = archive.memoryBackup?.archiveId === archive.archiveId && Boolean(archive.memoryBackup.content?.trim());
@@ -3348,7 +3380,7 @@ async function readCurrentMemory(context, archiveInfo, book, { reviewSource = fa
     } else if (markMemoryLost(context, archive)) changed = true;
     // The record came back (store restored by hand): its entry wins.
     if (archive.memoryLost && found) { delete archive.memoryLost; changed = true; }
-    if (backupMemory(archive, entry) || changed) await context.saveMetadata?.();
+    if (backupMemory(archive, entry) || changed) await saveChatMetadata(context);
     return entry;
 }
 
@@ -3368,7 +3400,7 @@ async function syncCurrentArchive({ reviewSource = false } = {}) {
     if (archiveInfo && settings.pendingRetries.includes(archiveInfo.archive.archiveId)) {
         archiveInfo.archive.autoTriggerArmed = true;
         settings.pendingRetries = settings.pendingRetries.filter(id => id !== archiveInfo.archive.archiveId);
-        await context.saveMetadata?.();
+        await saveChatMetadata(context);
         saveSettings();
     }
     let existing = await prepareStore(context, { create: false });
@@ -3621,7 +3653,7 @@ async function editCurrentMemory(text, base) {
         archiveInfo.archive.sourceDigest = record.sourceDigest;
         delete archiveInfo.archive.undoAtLength;
         backupMemory(archiveInfo.archive, savedEntry);
-        await context.saveMetadata?.();
+        await saveChatMetadata(context);
         currentSummaryEntry = savedEntry;
         memoryResolvedArchive = archiveInfo.archive.archiveId;
         refreshMemoryInjection(context);
@@ -3698,7 +3730,7 @@ async function deleteSummarySelection({ roundOnly = false, selection = selectedS
             if (!await waitForCurrentGeneration(context, currentArchive.chatId)) throw new Error('当前生成尚未结束，请稍后再试。');
             checkRestore();
             rememberSummaryHides(context, archive, meta.lastOperation);
-            await context.saveMetadata?.();
+            await saveChatMetadata(context);
             checkRestore();
         }
         data = await prepareStore(context, { create: false, readOnly: true });
@@ -3743,7 +3775,7 @@ async function deleteSummarySelection({ roundOnly = false, selection = selectedS
             }
         }
         if (stillCurrent()) {
-            await live.saveMetadata?.();
+            await saveChatMetadata(live);
         }
         if (selection.bookName !== STORE_NAME) return;
         closeSummaryPreview({ focus: false });
@@ -4114,7 +4146,7 @@ function refreshSourceValidity() {
     const context = getContext();
     const archive = context?.chatMetadata?.[MODULE_NAME];
     if (!settings?.enabled || !archive) return;
-    if (updateSourceReview(archive, context.chat)) context.saveMetadataDebounced?.();
+    if (updateSourceReview(archive, context.chat)) saveChatMetadataSoon(context);
 }
 
 function onChatContentChanged(messageIndex) {

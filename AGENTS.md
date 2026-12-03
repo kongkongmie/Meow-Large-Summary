@@ -17,7 +17,7 @@ SillyTavern（ST）扩展：把较早的聊天楼层整理成一份总结，存�
 ## 环境与命令
 
 - Node.js 22（已验证）。不需要 `npm install`。
-- `npm test`：语法检查 + 全部回归（2.0.0 时 410 项）。宿主契约测试没有 `output/hosts/` 时会标为 skipped。
+- `npm test`：语法检查 + 全部回归（2.0.1 时 412 项）。宿主契约测试没有 `output/hosts/` 时会标为 skipped。
 - `npm run hosts`：拉取 ST 1.14–1.18、TauriTavern 2.3.0 / Canary 的固定源码，之后 `npm test` 就不再跳过。
 - `npm run smoke`：打开 `http://127.0.0.1:8786` 的模拟酒馆（`?host=1.14`、`?host=tauri` 切换宿主），用 Playwright 点界面、截图。它不是真实酒馆，不能证明真机行为。
 
@@ -34,7 +34,8 @@ SillyTavern（ST）扩展：把较早的聊天楼层整理成一份总结，存�
 9. **原文核对先于调用模型**：总结前核对来源指纹，失配就停，不悄悄改写旧总结或楼层显隐。隐藏前 `verifySummaryInjection()` 做一次 dry run，确认正文出现在最终提示词里。
 10. **面板编辑**（`editCurrentMemory()`）：写一条 `manual-edit` 记录 + 可撤销的 `lastOperation`，同步副本和注入；基于过时正文的编辑拒绝保存。
 11. **兼容范围**：ST 1.14–1.18 和 TauriTavern。用到宿主新接口时走 `modules/host-api.js`，并在 `tests/host-contracts.mjs` 加对应的源码契约（文件接口、`setExtensionPrompt`、`registerMacro` 已有契约）。
-12. 不在设置、日志、存档里存密钥或连接地址；外部线路的连接信息只在内存里。
+12. **加载中的聊天一个字都不写**（2.0.1）：酒馆开聊天时先清空再下载，下载完才盖 `integrity`。`chatStillLoading()` 为真时 `ensureArchive()` 返回 null；所有元数据保存只能走 `saveChatMetadata()` / `saveChatMetadataSoon()`，别直接调 `context.saveMetadata` 或 `saveMetadataDebounced`。否则会把整份聊天覆盖成空壳。
+13. 不在设置、日志、存档里存密钥或连接地址；外部线路的连接信息只在内存里。
 
 ## 改动流程
 

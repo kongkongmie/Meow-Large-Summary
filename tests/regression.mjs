@@ -4548,3 +4548,47 @@ test('the chat backup follows panel edits and is created for older summaries on 
     await f.api.evaluate('syncCurrentArchive()');
     assert.equal(saves, 1, 'an unchanged backup is not saved again');
 });
+
+// 2.0.1: a slow cloud tavern auto-loading a 4.78 MB chat at start. ST had
+// cleared the chat and its metadata and was still downloading; the extension
+// created an archive and saved, and the server took the empty shell (no
+// integrity) over the whole chat file.
+test('nothing is saved into a chat that is still loading, at start or after an await', async () => {
+    const f = await fixture();
+    let saves = 0;
+    const loading = { ...f.context, chat: [], chatMetadata: {}, saveMetadata: async () => { saves++; } };
+    f.setContext(loading);
+    await f.api.evaluate('syncCurrentArchive()');
+    assert.equal(saves, 0, 'a chat that is still downloading must not be written');
+    assert.equal(loading.chatMetadata.auto_large_summary, undefined, 'nothing is invented for it either');
+    assert.equal(await f.api.evaluate('ensureArchive()'), null);
+
+    // The download finished: ST stamped integrity, CHAT_CHANGED syncs normally.
+    const loaded = { ...loading, chat: [{ mes: '你好', is_user: true }], chatMetadata: { integrity: 'loaded' } };
+    f.setContext(loaded);
+    await f.api.evaluate('syncCurrentArchive()');
+    assert.ok(saves > 0);
+    assert.ok(loaded.chatMetadata.auto_large_summary.archiveId);
+    assert.equal(loaded.chatMetadata.auto_large_summary.chatIntegrity, 'loaded');
+
+    // A save that resumes after the user opened another, still-loading chat is refused.
+    const before = saves;
+    f.setContext({ ...loaded, chatId: 'next-chat', chat: [], chatMetadata: {} });
+    await assert.rejects(f.api.evaluate('saveChatMetadata(__fixtures.context)'), /还在加载/);
+    assert.equal(saves, before);
+});
+
+test('the debounced metadata save skips a chat that started loading meanwhile', async () => {
+    const f = await fixture();
+    let saves = 0;
+    const loaded = { ...f.context, chatMetadata: { integrity: 'a' }, saveMetadata: async () => { saves++; } };
+    f.setContext(loaded);
+    f.api.evaluate('saveChatMetadataSoon(getContext())');
+    f.setContext({ ...loaded, chat: [], chatMetadata: {} });
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    assert.equal(saves, 0);
+    f.setContext(loaded);
+    f.api.evaluate('saveChatMetadataSoon(getContext())');
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    assert.equal(saves, 1);
+});
