@@ -52,7 +52,7 @@ export function settingsMarkup(version) {
                 <div class="als-range-ribbon" aria-hidden="true"><span class="als-range-hidden"></span><span class="als-range-old"></span><span class="als-range-recent"></span></div>
                 <p class="als-scope-description"></p>
               </div>
-              <p class="als-world-book-edit als-help" role="status" hidden>已读到世界书里手改的正文。可以继续总结，下次保存会把这版记为「世界书手改」。</p>
+              <p class="als-world-book-edit als-help" role="status" hidden>当前总结是手动修改过的版本。继续总结会以这版为准。</p>
               <div class="als-home-task"><div class="als-task-row"><div class="als-task-track"><span aria-hidden="true"></span><small class="als-task-state" role="status"></small></div><button type="button" class="menu_button als-cancel" hidden>停止生成</button></div></div>
               <button type="button" class="menu_button als-primary als-next-action" hidden></button>
               <button type="button" class="menu_button als-resume" hidden>继续总结</button>
@@ -89,12 +89,12 @@ export function settingsMarkup(version) {
                 <p class="als-memory-excerpt"></p>
                 <p class="als-summary-result" role="status"></p>
               </section>
-              <div class="als-memory-links"><button type="button" class="als-text-button als-view-current">查看完整记忆 ${uiIcon('arrow')}</button></div>
+              <div class="als-memory-links"><button type="button" class="als-text-button als-view-current">查看完整记忆 ${uiIcon('arrow')}</button><button type="button" class="als-text-button als-edit-current" hidden>修改总结 ${uiIcon('arrow')}</button></div>
               <div class="als-empty-memory" hidden>上次记忆<span>还没有总结记录</span></div>
               <div class="als-range-labels"><div><span class="als-range-key als-range-key-hidden"><i></i>已经隐藏</span><strong class="als-hidden-count">—</strong><small>当前实际状态</small></div><div><span class="als-range-key"><i></i>还将隐藏</span><strong class="als-hide-count">—</strong><small class="als-hide-range"></small></div><div><span class="als-range-key als-range-key-recent"><i></i>继续保留</span><strong class="als-keep-count">—</strong><small class="als-keep-range"></small></div></div>
               <div class="als-token-line"><span><small>最近计数</small><strong class="als-token-count">—</strong><small>token</small></span><button type="button" class="als-icon-button als-refresh-context" aria-label="重新计算上下文 token" title="重新计算上下文 token">${uiIcon('refresh')}</button></div><p class="als-token-threshold als-help"></p>
               <p class="als-auto-status als-help"></p><p class="als-token-comparison als-help"></p><p class="als-last-operation als-muted"></p>
-              <div class="als-book-state"><span class="als-book-status als-muted">正在读取世界书状态…</span><button type="button" class="als-icon-button als-book-check" aria-label="刷新世界书状态" title="刷新世界书状态">${uiIcon('refresh')}</button></div>
+              <div class="als-book-state"><span class="als-book-status als-muted">正在读取存档状态…</span><button type="button" class="als-icon-button als-book-check" aria-label="刷新存档状态" title="刷新存档状态">${uiIcon('refresh')}</button></div><div class="als-legacy-book" hidden><p class="als-help als-legacy-book-text"></p><button type="button" class="als-text-button als-legacy-book-release">取消旧世界书的全局启用</button></div>
             <details class="als-recovery als-disclosure"><summary>${uiIcon('undo')}<span>恢复与撤销</span><span class="als-disclosure-note">最近一次操作</span></summary>
               <p class="als-help">可以单独恢复本轮原文，或撤销最近一次记忆。</p>
               <div class="als-recovery-actions">
@@ -148,13 +148,14 @@ export function settingsMarkup(version) {
               <button type="button" class="menu_button als-compress">压缩已有总结…</button>
               <button type="button" class="menu_button als-compact" hidden>仅合并已有总结</button>
             </div></details>
-            <details class="als-disclosure als-advanced"><summary>${uiIcon('tune')}<span>世界书与指令位置</span><span class="als-disclosure-note">高级设置</span></summary><div class="als-disclosure-body">
-              <label class="als-field">世界书名称<input class="text_pole als-book" type="text" maxlength="80"></label>
-              <label class="als-field">世界书插入深度<input class="text_pole als-depth" type="number" min="0" step="1"></label><p class="als-help">首次总结自动创建并挂载世界书，每个存档独立保存。</p>
+            <details class="als-disclosure als-advanced"><summary>${uiIcon('tune')}<span>记忆位置与指令位置</span><span class="als-disclosure-note">高级设置</span></summary><div class="als-disclosure-body">
+              <label class="als-field">大总结放在哪里<select class="text_pole als-memory-position"><option value="auto">自动（默认）</option><option value="top">聊天记录最前面</option><option value="depth">聊天记录里的指定深度（@D）</option></select></label>
+              <p class="als-help als-memory-position-help"></p>
+              <div class="als-grid als-memory-depth-fields" hidden><label class="als-field">插入深度<input class="text_pole als-depth" type="number" min="0" max="9999" step="1"></label><label class="als-field">记忆角色<select class="text_pole als-memory-role"><option value="0">system（系统）</option><option value="1">user（用户）</option><option value="2">assistant（助手）</option></select></label></div>
               <label class="als-field">总结指令模式<select class="text_pole als-instruction-position"><option value="tail">独立总结任务（默认）</option><option value="before">角色定义之前（↑ Char）</option><option value="after">角色定义之后（↓ Char）</option><option value="depth">聊天深度（@D）</option></select></label>
               <div class="als-grid"><label class="als-field als-instruction-depth-field" hidden>指令深度<input class="text_pole als-instruction-depth" type="number" min="0" max="10000" step="1"></label><label class="als-field als-instruction-role-field" hidden>指令角色<select class="text_pole als-instruction-role"><option value="0">system（系统）</option><option value="1">user（用户）</option><option value="2">assistant（助手）</option></select></label></div>
-              <p class="als-help">默认将完整上下文作为资料，独立执行总结，避免续写预设干扰；其他选项沿用原生位置注入。世界书深度只影响保存后的记忆注入。</p>
-              <button type="button" class="als-text-button als-settings-reset" title="世界书名称保持不变：总结存在哪本书里，不算一项设置">回到默认设置</button>
+              <p class="als-help">总结指令模式决定「生成总结时」任务指令放在哪；上面的记忆位置决定「保存后的总结」平时放在哪。</p>
+              <button type="button" class="als-text-button als-settings-reset">回到默认设置</button>
             </div></details>
             <div class="als-savebar"><small class="als-settings-state" role="status">设置已保存</small><div class="als-save-actions"><button type="button" class="menu_button als-settings-discard">撤回修改</button><button type="button" class="menu_button als-primary als-settings-save">保存设置</button></div></div>
             <footer class="als-footer"><span class="als-version">v${version} · NUE-喵喵电波</span><div class="als-update-state"><small class="als-update-status als-muted">尚未检查更新</small><button type="button" class="als-text-button als-update-check">检查更新</button></div></footer>
@@ -183,8 +184,14 @@ export function settingsMarkup(version) {
               <div class="als-tree"></div><div class="als-pagination"><button type="button" class="menu_button als-page-prev">上一页</button><span class="als-page-label">1 / 1</span><button type="button" class="menu_button als-page-next">下一页</button></div>
             </div>
             <div class="als-preview-box" hidden>
-              <div class="als-reader-toolbar"><button type="button" class="als-text-button als-preview-close">${uiIcon('back')} 返回记录</button></div>
+              <div class="als-reader-toolbar"><button type="button" class="als-text-button als-preview-close">${uiIcon('back')} 返回记录</button><button type="button" class="menu_button als-edit-memory" hidden>修改这份总结</button></div>
               <h3 class="als-preview-title"></h3>
+              <section class="als-memory-editor" hidden aria-label="修改总结">
+                <p class="als-help">保存后立刻生效：下次发送时模型读到的就是这一版。历史里会多一条「手动修改」，改错了可以在「恢复与撤销」里撤销。之后继续总结，也会以这一版为准。</p>
+                <textarea class="text_pole als-memory-edit-text" rows="16" spellcheck="false" aria-label="总结正文"></textarea>
+                <small class="als-memory-edit-count als-muted" role="status"></small>
+                <div class="als-memory-edit-actions"><button type="button" class="als-text-button als-memory-edit-load">从文本文件载入…</button><input class="als-memory-edit-file" type="file" accept=".txt,.md,text/plain,text/markdown" hidden><span class="als-memory-edit-buttons"><button type="button" class="menu_button als-memory-edit-cancel">取消</button><button type="button" class="menu_button als-primary als-memory-edit-save">保存修改</button></span></div>
+              </section>
               <label class="als-field">查看内容<select class="text_pole als-history-select" aria-label="选择总结轮次"></select></label>
 
               <div class="als-reader-views" role="group" aria-label="总结显示方式"><button type="button" class="als-reader-mode" data-view="reading" aria-pressed="true">阅读</button><button type="button" class="als-reader-mode" data-view="source" aria-pressed="false">原文</button></div>
@@ -197,7 +204,7 @@ export function settingsMarkup(version) {
             <div class="als-discard-content">
               <h3 id="als-discard-title">放弃本次总结进度？</h3>
               <p class="als-help als-discard-description" id="als-discard-description"></p>
-              <p class="als-help">已经保存到世界书的总结会保留。下次总结需要重新处理这次任务的资料。</p>
+              <p class="als-help">已经保存的总结会保留。下次总结需要重新处理这次任务的资料。</p>
               <div class="als-actions"><button type="button" class="menu_button als-discard-cancel" autofocus>取消</button><button type="button" class="menu_button als-danger als-discard-confirm">确认放弃</button></div>
             </div>
           </dialog>

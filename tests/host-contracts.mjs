@@ -42,14 +42,7 @@ for (const version of ['1.14.0', '1.15.0', '1.16.0', '1.17.0', '1.18.0', 'tauri-
         assert.match(regex, /export function getRegexedString\(/);
         assert.match(world, /export (?:let|var) world_names/);
         assert.match(extensions, /generate_interceptor/);
-        // 1.8.0 lights the current chat's entry on the loaded lore copy: the event
-        // must fire before the scan drops disabled entries, and the global book
-        // selection must follow #world_info synchronously.
-        const loaded = world.indexOf('eventSource.emit(event_types.WORLDINFO_ENTRIES_LOADED, { globalLore, characterLore, chatLore, personaLore })');
-        assert.ok(loaded > 0 && loaded < world.indexOf('if (entry.disable == true)'), 'entries-loaded precedes the disable filter');
-        assert.match(world, /\$\('#world_info'\)\.on\('mousedown change', async function \(e\) \{(?:(?!await)[\s\S]){0,300}?onWorldInfoChange\('__notSlashCommand__'\);/);
-        assert.match(world, /export function onWorldInfoChange\(args, text\)/);
-        assert.match(world, /selected_world_info = tempWorldInfo;\s*\}\s*saveSettingsDebounced\(\);/);
+        // 2.0 reads the old book once, for the move; nothing else touches world info.
         if (['1.14.0', '1.15.0', '1.16.0', '1.17.0'].includes(version)) {
             assert.doesNotMatch(context, /getWorldInfoNames:/);
         } else assert.match(context, /getWorldInfoNames:/);
@@ -83,10 +76,26 @@ for (const version of ['1.14.0', '1.15.0', '1.16.0', '1.17.0', '1.18.0', 'tauri-
             assert.match(routes, /\/api\/backends\/chat-completions\/status/);
             assert.match(routes, /createChatCompletionStreamResponse\(context, payload, init\?\.signal/);
             assert.match(await read('src/scripts/util/safe-generate.js'), /await waitForIdle\(\)/);
+            // 2.0 store: upload and existence check exist on TT too.
+            const resources = await read('src/tauri/main/routes/resource-routes.js');
+            assert.match(resources, /router\.post\('\/api\/files\/upload'/);
+            assert.match(resources, /router\.post\('\/api\/files\/verify'/);
         } else {
             const backend = await read('src/endpoints/backends/chat-completions.js');
             assert.match(backend, /router.post\('\/process'/);
             assert.match(backend, /custom_include_headers/);
+            // 2.0 store: base64 upload into the user's files folder, and the existence check
+            // that tells a missing store apart from a login page.
+            const files = await read('src/endpoints/files.js');
+            assert.match(files, /router\.post\('\/upload'/);
+            assert.match(files, /writeFileSyncAtomic\(pathToUpload, request\.body\.data, 'base64'\)/);
+            assert.match(files, /router\.post\('\/verify'/);
         }
+        // 2.0 injection: the extension's own prompt, a registered macro, and a
+        // per-generation refresh that also runs for dry runs.
+        assert.match(context, /registerMacro\b/);
+        assert.match(script, /export function setExtensionPrompt\(key, value, position, depth, scan = false, role = extension_prompt_roles\.SYSTEM, filter = null\)/);
+        assert.match(script, /eventSource\.emit\(event_types\.GENERATION_STARTED, type, \{[^}]*\}, dryRun\)/);
+        assert.match(script, /values = substituteParams\(values\)/, 'extension prompts are macro-expanded: the memory must be escaped');
     });
 }

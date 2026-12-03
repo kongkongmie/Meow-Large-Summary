@@ -357,3 +357,14 @@ body.als-send-locked :is(#send_but, #option_continue, #option_regenerate, .swipe
 .als-settings.als-embedded > .inline-drawer > .inline-drawer-header,
 .als-settings.als-embedded .als-open-floating { display: none; }
 .als-settings.als-embedded > .inline-drawer > .inline-drawer-content { display: block !important; }
+
+/* 2.0：在面板里修改总结 */
+.als-memory-editor { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--als-rule); border-radius: 10px; }
+.als-memory-editor[hidden], .als-legacy-book[hidden] { display: none; }
+.als-settings .als-memory-edit-text { width: 100%; box-sizing: border-box; resize: vertical; min-height: 280px; max-height: 65vh; line-height: 1.8; }
+.als-memory-edit-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.als-memory-edit-buttons { display: flex; gap: 8px; margin-left: auto; }
+.als-memory-edit-buttons .menu_button { width: auto; white-space: nowrap; margin: 0; }
+/* While editing, the reader below steps aside. */
+.als-preview-box.als-editing > :is(.als-field, .als-reader-views, .als-record-detail, .als-reading, .als-preview, .als-reader-more) { display: none; }
+.als-legacy-book { display: flex; flex-direction: column; gap: 4px; padding-top: 8px; }

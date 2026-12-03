@@ -22,7 +22,9 @@ for (const [name, repo, commit] of hosts) {
         .map(file => `${tauri ? 'src' : 'public'}/${file}`);
     files.push(...(tauri ? ['src/tauri/main/routes/ai-routes.js', 'src/scripts/util/safe-generate.js',
         'src-tauri/crates/tt-application/src/services/chat_completion_service/payload/prompt_post_processing.rs']
-        : ['src/endpoints/backends/chat-completions.js']));
+        : ['src/endpoints/backends/chat-completions.js', 'src/endpoints/files.js']));
+    // 2.0 keeps summaries in user/files: TT serves them through its own routes.
+    if (tauri) files.push('src/tauri/main/routes/resource-routes.js');
     if (name === 'tauri-2.3.0') files.push('src/init.js', 'src/tauri/main/bootstrap.js');
     for (const file of files) {
         let response;

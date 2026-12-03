@@ -73,7 +73,7 @@ Only the whitelisted connection fields are accepted. Messages are assembled by
 Tavern; `type`, `n`, and streaming remain under the extension's control. If absent,
 `max_tokens` defaults to 65536 and `custom_prompt_post_processing` inherits the
 assembled request. The backend reads `secret_id` using its normal secrets store.
-The source coverage, stream handling, model-specific options, watchdog, worldbook
+The source coverage, stream handling, model-specific options, watchdog, store
 write verification and hiding are all handled by the existing summary engine.
 
 The user can select **External route** in API settings after a route is registered.
@@ -98,6 +98,45 @@ if (api?.getState()?.capabilities?.externalRoute) {
 // When the integration unloads:
 // api.setExternalRoute(null);
 ```
+
+## Memory placement and the preset macro (2.0.0)
+
+Since 2.0.0 the summary is no longer stored in a world book. The extension keeps
+it in its own file (`user/files/meow-large-summary__store.json`, plus a copy in
+each chat's metadata) and injects it itself. The user chooses where in
+**Settings → Advanced → Where the summary goes**:
+
+- `auto` (default): if any prompt of the active chat-completion preset contains
+  `{{meowSummary}}`, the macro carries the memory there and nothing else is
+  injected; otherwise the memory goes to the top of the chat history.
+- `top`: always the top of the chat history (`{{meowSummary}}` expands to an
+  empty string, so the memory is never sent twice).
+- `depth`: in the chat history at a chosen depth and role.
+
+A preset that wants a fixed place should add one prompt containing only
+`{{meowSummary}}`, preferably before Chat History, where context trimming cannot
+drop it. If that prompt is disabled in a generation, the extension still inserts
+the memory after the leading system messages.
+
+The memory text is escaped against macro expansion (a word joiner between `{{`,
+`}}`, `<USER>`-style tags and `<%`) and restored right before the request is
+sent. Do not post-process the expansion yourself.
+
+So that a preset still works without the extension installed, its own script may
+register the same macro as a fallback and delegate to the extension:
+
+```js
+const ctx = SillyTavern.getContext();
+ctx.registerMacro('meowSummary', () => window.MeowLargeSummary?.memoryMacro?.() ?? '');
+```
+
+Whichever registration ends up active, the result is the extension's.
+`memoryMacro()` returns exactly what `{{meowSummary}}` expands to now (an
+invisible mark plus the escaped memory, or an empty string). `getState().memory`
+reports `{ placement, present, macro }`; `placement` is `macro`, `top`, `depth`
+or the saved setting when nothing is injected. The capabilities list contains
+`memoryStore`, `memoryMacro` and `memoryEdit` (the user can edit the memory in
+the panel). There is no API to write the memory from outside.
 
 ## Embedding
 

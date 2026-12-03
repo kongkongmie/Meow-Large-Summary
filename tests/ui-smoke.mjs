@@ -9,7 +9,9 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const prefix = '/scripts/extensions/third-party/Meow-Large-Summary/';
 const host = process.argv[3];
 const books = {};
+let store = null;
 let modelCalls = 0;
+const STORE = 'meow-large-summary__store.json';
 const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>喵喵大总结 · 本地模拟宿主检查</title>
 <link rel="stylesheet" href="${prefix}style.css">
@@ -51,6 +53,8 @@ const context={
  async updateWorldInfoList(){const names=await (await fetch('/fixture/books')).json(); context.worldNames=names;if(legacy)(await import('/scripts/world-info.js')).setNames(names);const select=document.querySelector('#world_info');const old=[...select.selectedOptions].map(o=>o.value);select.replaceChildren(...names.map(n=>{const o=new Option(n,n);o.selected=old.includes(n);return o}));},
  getWorldInfoNames:()=>context.worldNames ?? [],
  async saveWorldInfo(name,data){await fetch('/fixture/save',{method:'POST',headers:context.getRequestHeaders(),body:JSON.stringify({name,data})})},reloadWorldInfoEditor(){},
+ extensionPrompts:{},setExtensionPrompt(key,value,position,depth,scan,role){context.extensionPrompts[key]={value,position,depth,scan,role}},
+ macros:{},registerMacro(name,fn){context.macros[name]=fn},
  substituteParamsExtended:value=>value.replaceAll('{{user}}','用户'),
  async executeSlashCommandsWithOptions(command){const m=/^\\/(hide|unhide) (\\d+)-(\\d+)$/.exec(command);if(!m)throw Error('unsupported fixture command');await context.SlashCommandParser.commands[m[1]].callback({},m[2]+'-'+m[3]);return{}},
  stopGeneration(){window.smoke.cancelled=true},
@@ -60,22 +64,9 @@ const context={
   const core=context.chat.filter(m=>!m.is_system).map((m,index)=>({...m,index}));
   if(!dryRun){let aborted=false;window.meowLargeSummaryGenerationInterceptor(core,100000,()=>{aborted=true},type);if(aborted)return '';}
   const messages=core.slice(window.smoke.trimSource?90:0).map(m=>({role:m.is_user?'user':'assistant',content:m.mes}));
-  const {books}=await (await fetch('/fixture/metrics')).json();
-  const entries=new Map();
-  const lore={globalLore:[],characterLore:[],chatLore:[],personaLore:[]};
-  for(const option of document.querySelector('#world_info').selectedOptions){
-   for(const entry of Object.values(books[option.value]?.entries ?? {})){
-    lore.globalLore.push({...entry,world:option.value});
-   }
-  }
-  // Like every supported host: loaded entries are announced before disabled ones are dropped.
-  await eventSource.emit(eventTypes.WORLDINFO_ENTRIES_LOADED,lore);
-  for(const entry of lore.globalLore){
-   if(entry.disable || !entry.constant || window.smoke.failBudget)continue;
-   entries.set(entry.world+'.'+entry.uid,entry);
-   messages.unshift({role:'system',content:entry.content});
-  }
-  if(eventTypes.WORLDINFO_SCAN_DONE)await eventSource.emit(eventTypes.WORLDINFO_SCAN_DONE,{activated:{entries}});
+  // 2.0: the extension injects its own memory (a host would expand macros in it first).
+  const memory=context.extensionPrompts.meow_large_summary_memory?.value;
+  if(memory && !window.smoke.failBudget)messages.unshift({role:'system',content:memory});
   await eventSource.emit(eventTypes.CHAT_COMPLETION_PROMPT_READY,{chat:messages,dryRun});
   await eventSource.emit(eventTypes.GENERATE_AFTER_DATA,{prompt:messages},dryRun);
   if(dryRun)return;
@@ -98,21 +89,20 @@ const deleteLast=document.createElement('button');deleteLast.type='button';delet
 deleteLast.onclick=async()=>{context.chat.pop();persist();await eventSource.emit(eventTypes.MESSAGE_DELETED,context.chat.length);};
 document.querySelector('#fixture-controls').append(deleteLast);
 document.querySelector('#fixture-hide').onchange=event=>{window.smoke.failHide=event.target.checked};
-for(const [key,label] of [['failBudget','模拟世界书预算不足'],['truncated','模拟模型回复截断'],['trimSource','模拟上下文裁剪']]){
+for(const [key,label] of [['failBudget','模拟预设删掉了记忆'],['truncated','模拟模型回复截断'],['trimSource','模拟上下文裁剪']]){
  const row=document.createElement('label'),input=document.createElement('input');input.type='checkbox';input.id='fixture-'+key;
  input.onchange=()=>{window.smoke[key]=input.checked};row.append(input,document.createTextNode(label));document.querySelector('#fixture-controls').append(row);
 }
 const editOld=document.createElement('button');editOld.id='fixture-edit-old';editOld.textContent='修改已总结的旧剧情';
 editOld.onclick=async()=>{context.chat[0].mes+='旧剧情已纠正。';persist();await eventSource.emit(eventTypes.MESSAGE_UPDATED,0);};
 document.querySelector('#fixture-controls').append(editOld);
-const bookName=()=>context.extensionSettings.auto_large_summary.worldBookName;
-const deleteBook=document.createElement('button');deleteBook.id='fixture-delete-book';deleteBook.textContent='删除大总结世界书';
-deleteBook.onclick=async()=>{await fetch('/fixture/delete',{method:'POST',body:JSON.stringify({name:bookName()})});await context.updateWorldInfoList();};
-const unmountBook=document.createElement('button');unmountBook.id='fixture-unmount-book';unmountBook.textContent='取消大总结世界书的全局启用';
-unmountBook.onclick=()=>{for(const option of document.querySelector('#world_info').options)if(option.value===bookName())option.selected=false;};
+const deleteBook=document.createElement('button');deleteBook.id='fixture-delete-book';deleteBook.textContent='删除插件存档文件';
+deleteBook.onclick=async()=>{await fetch('/fixture/delete-store',{method:'POST'});};
+const legacyBook=document.createElement('button');legacyBook.id='fixture-legacy-book';legacyBook.textContent='模拟 1.x 旧世界书（刷新后搬家）';
+legacyBook.onclick=async()=>{await fetch('/fixture/legacy',{method:'POST',body:JSON.stringify({chat:context.chatId,archiveId:context.chatMetadata.auto_large_summary?.archiveId})});const s=context.extensionSettings.auto_large_summary;delete s.legacyMigration;persist();};
 const sendNormal=document.createElement('button');sendNormal.id='fixture-send';sendNormal.textContent='模拟发送一条消息';
 sendNormal.onclick=()=>context.generate('normal');
-document.querySelector('#fixture-controls').append(deleteBook,unmountBook,sendNormal);
+document.querySelector('#fixture-controls').append(deleteBook,legacyBook,sendNormal);
 document.querySelector('#fixture-new').onclick=async()=>{
  context.chatId='林间驿站 · '+Date.now().toString().slice(-5);
  context.chat=Array.from({length:100},(_,i)=>({mes:'第 '+i+' 层的测试剧情和人物约定。',name:i%2?'测试角色':'用户',is_user:!(i%2),is_system:false}));
@@ -137,6 +127,7 @@ const server = http.createServer(async (request, response) => {
             return send(await readFile(path.join(host, 'node_modules', library), 'utf8'), 'text/javascript');
         }
         if (url.pathname === '/fixture/books') return send(Object.keys(books));
+        if (url.pathname === `/user/files/${STORE}`) return store ? send(store) : send('Not found', 'text/plain', 404);
         if (url.pathname === '/api/extensions/discover') return send([{ name: 'third-party/Meow-Large-Summary', type: 'local' }]);
         if (url.pathname === '/api/extensions/version') return send({ isUpToDate: true });
         if (url.pathname === '/script.js') return send(`export const is_send_press=false;export const isGenerating=()=>false;export async function saveSettings(){window.smoke.persist();await window.smoke.context.eventSource.emit('SETTINGS_UPDATED')}`, 'text/javascript');
@@ -156,12 +147,22 @@ const server = http.createServer(async (request, response) => {
         if (url.pathname === '/api/worldinfo/get') return send(books[body.name] ?? { entries: {} });
         if (url.pathname === '/fixture/save') { books[body.name] = body.data; return send({ ok: true }); }
         if (url.pathname === '/fixture/delete') { delete books[body.name]; return send({ ok: true }); }
+        if (url.pathname === '/api/files/upload') { store = JSON.parse(Buffer.from(body.data, 'base64').toString('utf8')); return send({ path: `user/files/${body.name}` }); }
+        if (url.pathname === '/api/files/verify') return send(Object.fromEntries((body.urls ?? []).map(item => [item, Boolean(store)])));
+        if (url.pathname === '/fixture/delete-store') { store = null; return send({ ok: true }); }
+        if (url.pathname === '/fixture/legacy') {
+            const content = '1.x 时代的旧总结：林青与旅行者在驿站约定明早出发。';
+            books['喵喵大总结世界书'] = { entries: { 0: { uid: 0, content, constant: false, disable: true, extensions: { auto_large_summary: {
+                owner: 'auto_large_summary', storageVersion: 3, archiveId: body.archiveId ?? 'legacy-archive', cardKey: 'smoke.png', characterName: '测试角色',
+                chatName: body.chat, round: 1, records: [{ round: 1, content, coveredFrom: 0, coveredTo: 9 }], coveredTo: 9 } } } } };
+            return send({ ok: true });
+        }
         if (url.pathname === '/api/backends/chat-completions/generate') {
             modelCalls += 1;
             await new Promise(resolve => setTimeout(resolve, 600));
             return send({ choices: [{ finish_reason: body.fixtureTruncated ? 'length' : 'stop', message: { content: '<details><summary>第 '+modelCalls+' 次记忆 · 林间驿站</summary><p>10 月 6 日傍晚，旅行者与林青在驿站碰面。两人确认旧地图上的标记指向北侧渡口，决定等雨停后再出发。</p><ul><li><strong>重要约定：</strong>明早七点在旅店门口会合，出发前检查绳索与灯油。</li><li><strong>保留线索：</strong>铜钥匙由旅行者保管，林青收起了地图。</li><li><strong>待解决：</strong>渡口停航的原因尚未查明。</li></ul><p>关系变化：林青开始主动分享路线判断，但仍未解释自己为何熟悉这片山林。</p></details><details><summary>角色与物品</summary><p>旅行者：保管钥匙与灯具。林青：负责地图、补给与路线。</p></details>' } }] });
         }
-        if (url.pathname === '/fixture/metrics') return send({ modelCalls, books });
+        if (url.pathname === '/fixture/metrics') return send({ modelCalls, books, store });
         return send({ error: 'Unknown fixture path' }, 'application/json', 404);
     } catch (error) { send({ error: error.message }, 'application/json', 500); }
 });

@@ -1,5 +1,13 @@
 # 兼容性核验
 
+## 2.0.0 告别世界书（2026-12-03）
+
+- 存档：`POST /api/files/upload`（base64，原子写入）+ 静态 `GET /user/files/<名字>`；契约确认 ST 1.14–1.18 的 `src/endpoints/files.js` 有 `/upload`、`/verify`，TT 2.3.0 / Canary 的 `resource-routes.js` 有同名路由。读到 HTML 时先调 `/api/files/verify` 核实，确认文件不存在才当作新建。
+- 注入：`setExtensionPrompt(key, value, 1, depth, false, role)`；契约确认签名，以及 `getExtensionPrompt` 会对内容做 `substituteParams`（所以总结要先转义）。`GENERATION_STARTED` 在 dry run 时也发出，用来刷新注入；拦截器只在非 dry run 时运行。
+- 宏：`context.registerMacro`（1.14 起有，新宏引擎下标为 deprecated 但仍可用）。新宏引擎的标识符只认 ASCII，所以宏名是 `meowSummary`。
+- 旧世界书只在第一次启动时用 `/api/worldinfo/get` 读一次；不再依赖 `WORLDINFO_ENTRIES_LOADED`、`WORLDINFO_SCAN_DONE` 或 `#world_info` 的全局勾选。
+- 本轮在本地模拟宿主（`tests/ui-smoke.mjs`）里实测了总结、面板编辑、注入转义和设置页；未在真实酒馆、TT 原生 WebView 或真实模型上实测。
+
 ## 1.8.0 临时点亮与删书恢复（2026-11-30）
 
 - 注入改为监听 `WORLDINFO_ENTRIES_LOADED`，只替换宿主本次扫描的临时数组元素，不修改缓存的世界书对象。固定源码契约确认 ST 1.14–1.18、TT 2.3.0 和 TT Canary 都在 `entry.disable == true` 过滤之前发出该事件，且每次生成都会重新发出。

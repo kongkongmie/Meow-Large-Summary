@@ -176,10 +176,10 @@ export function automaticStatus(settings, archive, journal, { hasChat, busy, has
     if (!settings.enabled) return { label: '已停用', reason: '插件已关闭，不会自动总结。' };
     if (!hasChat) return { label: '等待聊天', reason: '请先打开单人聊天存档。' };
     if (busy) return { label: '处理中', reason: '当前操作结束后更新自动总结状态。' };
-    if (archive?.pendingContinuation) return { label: '等待导入确认', reason: '接续总结尚未写入当前聊天的世界书条目，可重试导入。' };
+    if (archive?.pendingContinuation) return { label: '等待导入确认', reason: '接续总结尚未写入当前聊天的存档，可重试导入。' };
     if (archive?.sourceChanged) return { label: '记忆待确认', reason: '原文已改变，可更新记忆，或选择保留现有总结。' };
     if (archive?.branch?.needsRebuild) return { label: '等待更新', reason: '当前分支需要确认可复用的记忆，可在记录中查看。' };
-    if (archive?.pendingSummarySave) return { label: '等待保存确认', reason: '请刷新世界书状态，确认上次总结是否已保存。' };
+    if (archive?.pendingSummarySave) return { label: '等待保存确认', reason: '请刷新存档状态，确认上次总结是否已保存。' };
     if (journal?.combinedRestorePending && !journal.messagesRestored) return { label: '等待恢复原文', reason: '总结已撤销，请继续完成本次原文恢复。' };
     if (journal?.phase === 'saved' && !journal.messagesRestored) return { label: '等待隐藏', reason: '总结已保存，请只重试隐藏，无需重新生成。' };
     if (archive?.coverageBlocked) return { label: '输入检查未通过', reason: '自动总结已暂停。检查上下文和请求设置后可手动重试。' };
@@ -229,7 +229,7 @@ export function entryRevision(entry, marker) {
 
 export function sourceDescription(record) {
     if (!record) return '暂无总结记录';
-    if (record.operation === 'manual-edit') return '世界书手改正文，沿用原记录的覆盖范围';
+    if (record.operation === 'manual-edit') return '手动修改的正文，沿用原记录的覆盖范围';
     if (record.operation === 'carry') return `接续自“${record.fromChat}”的已保存总结`;
     const source = Number.isInteger(record.sourceEnd) && record.sourceEnd >= 0
         ? `总结时到第 ${record.sourceEnd} 层（${record.sourceEnd + 1} 条消息）` : '旧记录未保存总结来源终点';

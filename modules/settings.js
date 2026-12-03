@@ -242,8 +242,13 @@ export const DEFAULT_SETTINGS = Object.freeze({
     geminiShieldOutput: false,
     threshold: 80000,
     keepRecent: 8,
+    // 2.0 起不再用世界书；这个名字只用来找旧书做一次性搬家
     worldBookName: '喵喵大总结世界书',
+    // 记忆注入位置：auto = 预设里写了 {{meowSummary}} 就放那里，否则放在聊天记录最前面；
+    // top = 固定聊天记录最前面；depth = 按 depth / memoryRole 插在聊天记录里
+    memoryPosition: 'auto',
     depth: 9999,
+    memoryRole: 0,
     mode: 'incremental',
     // 1.6.0 起新装默认 MoM 大总结；已有用户保存过的风格不变（见 getSettings）
     promptStyle: 'chronicle',

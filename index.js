@@ -2,13 +2,13 @@ import { LEGACY_DEFAULT_PROMPT, DEFAULT_PROMPT, DEFAULT_MERGED_PROMPT, DEFAULT_S
 import { settingsMarkup, uiIcon } from './modules/settings-ui.js';
 import { renderSummaryReader, memoryExcerpt } from './modules/summary-reader.js';
 import { mountFloatingPanel } from './modules/floating-panel.js';
-import { nativeScript, chatCompletionApi, tokenizerApi, regexApi, worldInfoNames, inputTokenBudget, isTauriTavernHost } from './modules/host-api.js';
+import { nativeScript, chatCompletionApi, tokenizerApi, worldInfoNames, inputTokenBudget, isTauriTavernHost } from './modules/host-api.js';
 import { activeRecords, archiveTransition, branchRecords, combineRecords, consecutiveRanges, createHistoryDigestReader, entryRevision, historyDigest, memoryUpdateCheckpoint, messageFingerprint, recoveryMatches, sourceChangeAccepted, sourceDescription, summarySourceChanged, summaryScope, summaryResultText, automaticStatus, tokenComparisonText, textDigest, visibilityChanges } from './modules/summary-model.js';
 import { createCoveragePlan, captureCoverageSources, createCoverageVerifier, matchesRequestBody, thresholdBudgetWarning } from './modules/source-coverage.js';
-import { readWorldBook, saveVerifiedBook } from './modules/world-book.js';
+import { readWorldBook } from './modules/world-book.js';
+import { MACRO_MARK, STORE_LABEL, escapeMacros, mapMessageText, readStore, saveVerifiedStore, stripMacroMark, unescapeMacros, writeStore } from './modules/memory-store.js';
 import { setTaskStage, taskLabel } from './modules/task-state.js';
 import { fetchJson, combineRequestSignals, createIdleWatchdog } from './modules/network.js';
-import { verifyLegacyInjection } from './modules/injection-proof.js';
 import { tauriPromptPreview } from './modules/tauri-prompt-preview.js';
 import { completionFailure, promptContainsText, summaryOutputFailure } from './modules/generation-validation.js';
 import { buildSummaryMessages, buildSummaryTextPrompt, SUMMARY_TASK_INSTRUCTION } from './modules/summary-prompt.js';
@@ -20,9 +20,16 @@ import { createSummaryJobStore, generateSummaryJob, summaryConnectionSignature }
 
 const MODULE_NAME = 'auto_large_summary';
 const ENTRY_MARKER = 'auto_large_summary';
-const EXTENSION_VERSION = '1.8.2';
+const EXTENSION_VERSION = '2.0.0';
 const SECONDARY_MAX_TOKENS = 65536;
 const SUMMARY_INJECTION_ID = 'meow_large_summary_instruction';
+// 2.0: the saved memory is injected by the extension itself (no world book).
+const MEMORY_PROMPT_ID = 'meow_large_summary_memory';
+const MEMORY_MACRO = 'meowSummary';
+const MEMORY_TOP_DEPTH = 9999;
+const LEGACY_BOOK_NAME = '喵喵大总结世界书';
+// Every identity check that used to compare book names now compares this.
+const STORE_NAME = 'meow-large-summary-store';
 
 let settings;
 let ui;
@@ -38,8 +45,8 @@ let requestPreview = false;
 let thresholdCheckInProgress = false;
 let sendLockDepth = 0;
 const lockedControls = new Map();
-const SEND_CONTROL_SELECTOR = '#send_but, #option_continue, #option_regenerate, .swipe_left, .swipe_right, .als-settings input:not(.als-enabled), .als-settings .als-mode, .als-settings .als-style, .als-settings .als-api-mode, .als-model-select, .als-model-fetch, .als-settings .als-instruction-position, .als-settings .als-instruction-role, .als-settings .als-prompt, .als-run, .als-compact, .als-compress, .als-rebuild, .als-retain-memory, .als-retry-hide, .als-restore, .als-undo, .als-undo-restore, .als-settings-save, .als-settings-reset, .als-prompt-save, .als-prompt-use, .als-edit-running, .als-custom-template, .als-next-action, .als-prompt-reset, .als-delete-archive, .als-delete-round, .als-update-apply';
-const worldBookPreparations = new Map();
+const SEND_CONTROL_SELECTOR = '#send_but, #option_continue, #option_regenerate, .swipe_left, .swipe_right, .als-settings input:not(.als-enabled), .als-settings .als-mode, .als-settings .als-style, .als-settings .als-api-mode, .als-model-select, .als-model-fetch, .als-settings .als-instruction-position, .als-settings .als-instruction-role, .als-settings .als-prompt, .als-run, .als-compact, .als-compress, .als-rebuild, .als-retain-memory, .als-retry-hide, .als-restore, .als-undo, .als-undo-restore, .als-settings-save, .als-settings-reset, .als-prompt-save, .als-prompt-use, .als-edit-running, .als-custom-template, .als-next-action, .als-prompt-reset, .als-delete-archive, .als-delete-round, .als-update-apply, .als-edit-memory, .als-edit-current, .als-memory-edit-save';
+let storePreparation = null;
 const MODE_LABELS = { incremental: '多次大总结', merged: '合并大总结' };
 // 编辑器里的模板槽位比运行模式多一个「压缩」
 const TEMPLATE_LABELS = { ...MODE_LABELS, compress: '压缩总结' };
@@ -100,8 +107,9 @@ const EXTERNAL_ROUTE_ERROR = '喵，外部线路未就绪（蓝图副 API 中心
 const EXTERNAL_ROUTE_FIELDS = ['chat_completion_source', 'model', 'secret_id', 'custom_url', 'custom_include_headers',
     'reverse_proxy', 'proxy_password', 'vertexai_region', 'zai_endpoint', 'siliconflow_endpoint', 'minimax_endpoint',
     'custom_prompt_post_processing', 'max_tokens', 'temperature'];
-const capabilities = Object.freeze(Object.assign(['runManual.template', 'compress', 'inputCap', 'geminiShield', 'externalRoute'], { externalRoute: true }));
-const SETTING_FIELDS = ['enabled', 'autoEnabled', 'streamSummary', 'geminiShieldInput', 'geminiShieldOutput', 'threshold', 'keepRecent', 'worldBookName', 'depth', 'mode', 'promptStyle', 'instructionPosition', 'instructionDepth', 'instructionRole', 'apiMode', 'secondaryUrl', 'secondaryKey', 'secondaryModel', 'secondaryModels', 'inputCap', 'inputCapTokens', 'compressTarget'];
+const capabilities = Object.freeze(Object.assign(['runManual.template', 'compress', 'inputCap', 'geminiShield', 'externalRoute', 'memoryStore', 'memoryMacro', 'memoryEdit'],
+    { externalRoute: true, memoryStore: true, memoryMacro: true, memoryEdit: true }));
+const SETTING_FIELDS = ['enabled', 'autoEnabled', 'streamSummary', 'geminiShieldInput', 'geminiShieldOutput', 'threshold', 'keepRecent', 'memoryPosition', 'depth', 'memoryRole', 'mode', 'promptStyle', 'instructionPosition', 'instructionDepth', 'instructionRole', 'apiMode', 'secondaryUrl', 'secondaryKey', 'secondaryModel', 'secondaryModels', 'inputCap', 'inputCapTokens', 'compressTarget'];
 const INSTRUCTION_POSITIONS = { tail: null, before: 2, after: 0, depth: 1 };
 
 function setStatus(message) {
@@ -125,6 +133,9 @@ function integrationState() {
         sourceVersion: EXTENSION_VERSION,
         capabilities,
         externalRoute: Object.freeze({ registered: Boolean(externalRoute), label: externalRouteDisplay?.label ?? externalRoute?.label ?? '' }),
+        // 2.0: where the memory goes. 'macro' means the preset's {{meowSummary}} carries it.
+        memory: Object.freeze({ placement: memoryInjection.mode === 'none' ? (settings?.memoryPosition ?? 'auto') : memoryInjection.mode,
+            present: Boolean(memoryInjection.text), macro: MEMORY_MACRO }),
         message: !integrationReady ? '喵喵大总结正在准备' : busy ? taskLabel(activeRun) || '喵喵大总结正在处理'
             : !settings?.enabled ? '大总结已关闭' : routeMissing ? '外部线路未就绪：需要蓝图预设的副 API 中心' : paused ? '自动总结已暂停，请查看大总结面板'
                 : settings.autoEnabled ? '自动总结已开启' : '手动总结已就绪 · 自动触发关闭',
@@ -176,6 +187,12 @@ export const integration = Object.freeze({
     },
     unmount(container) {
         return floatingPanel?.unmount(container) ?? false;
+    },
+    // 2.0: what {{meowSummary}} expands to right now. A preset script may
+    // register the same macro as a fallback and delegate here, so whichever
+    // registration wins, the result is the extension's.
+    memoryMacro() {
+        return memoryMacroValue();
     },
 });
 
@@ -235,17 +252,17 @@ async function discardSummaryProgress(archiveId, expectedJob) {
         setStatus('当前操作尚未结束，请稍后再放弃进度。');
         return false;
     }
-    const bookName = settings.worldBookName;
+    const bookName = STORE_NAME;
     archiveEditInProgress = true;
     lockSending();
     try {
         if (archive.pendingSummarySave) {
             setStatus('正在确认上次总结是否已保存…');
-            const data = await prepareWorldBook(context, bookName, { create: false, readOnly: true });
+            const data = await prepareStore(context, { create: false, readOnly: true });
             const live = getContext();
-            if (!settings.enabled || settings.worldBookName !== bookName || live?.chat !== context.chat
+            if (!settings.enabled || STORE_NAME !== bookName || live?.chat !== context.chat
                 || live?.chatMetadata?.[MODULE_NAME] !== archive || summaryJob(archiveId) !== expectedJob) {
-                throw new Error('聊天、世界书或总结任务已变化，请重新确认。');
+                throw new Error('聊天、存档或总结任务已变化，请重新确认。');
             }
             const entry = listOwnedEntries(data).find(item => entryMetadata(item)?.archiveId === archiveId
                 && entryMetadata(item)?.cardKey === archive.cardKey) ?? null;
@@ -254,7 +271,7 @@ async function discardSummaryProgress(archiveId, expectedJob) {
             await context.saveMetadata?.();
         }
         if (getContext()?.chat !== context.chat || getContext()?.chatMetadata?.[MODULE_NAME] !== archive
-            || settings.worldBookName !== bookName || !settings.enabled) throw new Error('聊天或设置已变化，请重新确认。');
+            || STORE_NAME !== bookName || !settings.enabled) throw new Error('聊天或设置已变化，请重新确认。');
         if (!clearSummaryJob(archiveId)) return false;
         const draft = incompleteResults.get(archiveId);
         setStatus(`已放弃本次进度。${draft ? '未完成正文仍可在下方复制或删除。' : '现在可以重新总结。'}`);
@@ -540,7 +557,6 @@ function applyEnabledState(value) {
             context.saveMetadataDebounced?.();
         }
         stopPluginWork();
-        setStatus('插件已关闭，正在关闭总结条目的注入喵…');
         void scheduleDisabledCleanup();
     } else void scheduleChatSync();
     syncSettingsState();
@@ -552,59 +568,14 @@ function applyEnabledState(value) {
     });
 }
 
-function scheduleDisabledCleanup({ bookName = settings.worldBookName } = {}) {
+// 2.0: nothing is stored where the host could inject it, so turning the
+// extension off only has to withdraw its own injection.
+function scheduleDisabledCleanup() {
     if (settings.enabled) return Promise.resolve();
-    disabledCleanupPending += 1;
-    const revision = enabledRevision;
-    const stillDisabled = () => !settings.enabled && revision === enabledRevision;
-    // Finish any older save before switching the entries off. Enabling again
-    // queues archive activation behind this operation, so an old cleanup
-    // cannot overwrite the newly selected archive.
-    const operation = chatSyncChain.catch(() => {}).then(async () => {
-        const deadline = Date.now() + 30000;
-        while (runInProgress || thresholdCheckInProgress || promptProbe || archiveEditInProgress) {
-            if (!stillDisabled()) return;
-            if (Date.now() >= deadline) throw new Error('上一轮处理尚未结束，请在世界书中手动关闭总结条目。');
-            await new Promise(resolve => setTimeout(resolve, 80));
-        }
-        if (!stillDisabled()) return;
-        const context = getContext();
-        if (!context) return;
-        archiveEditInProgress = true;
-        lockSending();
-        try {
-            const listed = await hasWorldBook(context, bookName);
-            if (!stillDisabled() || !listed) return;
-            const data = await readWorldBookData(context, bookName);
-            if (!stillDisabled()) return;
-            const owned = listOwnedEntries(data);
-            if (!owned.some(entry => entry.disable !== true || entry.constant !== false)) return;
-            for (const entry of owned) { entry.disable = true; entry.constant = false; }
-            await context.saveWorldInfo(bookName, data, true);
-            if (!stillDisabled()) return;
-            const persisted = await readWorldBookData(context, bookName);
-            if (!stillDisabled()) return;
-            if (listOwnedEntries(persisted).length !== owned.length || owned.some(entry => {
-                const saved = persisted.entries[entry.uid];
-                return !saved || saved.disable !== true || saved.constant !== false
-                    || saved.content !== entry.content
-                    || JSON.stringify(saved.extensions) !== JSON.stringify(entry.extensions);
-            })) throw new Error('总结条目关闭后未能读回确认，请在世界书中手动关闭总结条目。');
-            context.reloadWorldInfoEditor?.(bookName);
-        } finally {
-            archiveEditInProgress = false;
-            unlockSending();
-        }
-    }).finally(() => { disabledCleanupPending -= 1; publishIntegrationState(); });
-    chatSyncChain = operation.then(() => {
-        if (stillDisabled()) setStatus('插件已关闭，总结条目已停用，不再注入聊天喵。');
-    }).catch(error => {
-        if (!stillDisabled()) return;
-        console.error('[喵喵大总结] 停用条目失败：', error);
-        setStatus(`插件已关闭，但总结条目停用失败：${error.message}`);
-        notify('error', `总结条目停用失败：${error.message}`);
-    });
-    return chatSyncChain;
+    refreshMemoryInjection();
+    setStatus('插件已关闭，总结不再注入聊天喵。');
+    publishIntegrationState();
+    return Promise.resolve();
 }
 
 function summaryWasCancelled() {
@@ -618,6 +589,8 @@ function assertSummaryActive() {
 }
 
 function onFinalPromptData(data, dryRun) {
+    // Text completion has no later hook: restore the memory's braces here.
+    for (const key of ['prompt', 'input']) if (typeof data?.[key] === 'string') data[key] = finalizeOutgoingText(data[key]);
     if (!dryRun && summaryRequest?.native) {
         if (summaryWasCancelled() || !isSameArchive(getContext(), summaryRequest.archiveInfo, summaryRequest.characterId)) {
             summaryRequest.cancelled = true;
@@ -641,6 +614,9 @@ function onFinalPromptData(data, dryRun) {
 }
 
 function onMainApiRequest(data) {
+    // The last point before a chat-completion request leaves: give the model
+    // the memory's original braces back (see escapeMacros).
+    if (Array.isArray(data?.messages)) mapMessageText(data.messages, finalizeOutgoingText);
     if (summaryRequest?.sending && data.type === 'quiet' && Array.isArray(data.messages)) {
         if (summaryWasCancelled() || !isSameArchive(getContext(), summaryRequest.archiveInfo, summaryRequest.characterId)) {
             summaryRequest.cancelled = true;
@@ -796,46 +772,20 @@ async function countAssembledPrompt(context, data) {
     return await context.getTokenCountAsync(prompt, 0);
 }
 
+// Before hiding anything, prove the saved memory reaches the final prompt the
+// model would get: one dry run, read after every hook and post-processing.
 async function verifySummaryInjection(context, entry) {
     updateTaskStage('verifying');
-    const event = context.eventTypes?.WORLDINFO_SCAN_DONE;
-    const bookName = settings.worldBookName;
-    const archiveId = entryMetadata(entry)?.archiveId;
-    const { getRegexedString, regex_placement } = await regexApi();
-    const matchesEntry = candidate => candidate.world === bookName
-        && String(candidate.uid) === String(entry.uid) && entryMetadata(candidate)?.archiveId === archiveId;
-    if (!event) {
-        return await verifyLegacyInjection(context, {
-            matchesEntry, assertActive: assertSummaryActive,
-            marker: `MEWO_VERIFY_${randomId()}`,
-            preview: async () => await processedPreview(context, await assemblePrompt(context)),
-            expectedText: async candidate => getRegexedString(
-                context.substituteParamsExtended ? await context.substituteParamsExtended(candidate.content) : candidate.content,
-                regex_placement.WORLD_INFO,
-                { depth: candidate.position === 4 ? (candidate.depth ?? 4) : null, isMarkdown: false, isPrompt: true }),
-        });
-    }
-    if (!context.eventSource?.removeListener) throw new Error('酒馆缺少世界书扫描确认接口；总结已保留，未隐藏消息。');
-    let activated = null;
-    const observe = scan => {
-        const entries = scan?.activated?.entries;
-        activated = entries?.values ? [...entries.values()].find(matchesEntry) : null;
-    };
-    context.eventSource.on(event, observe);
-    context.eventSource.makeLast?.(event, observe);
-    try {
-        const data = await assemblePrompt(context);
-        assertSummaryActive();
-        if (!activated) throw new Error('总结已保存，但没有通过世界书激活或预算检查；未隐藏消息。请调整世界书预算或预设后重试隐藏。');
-        // Match the host's at-depth fallback for older entries without depth.
-        const expected = getRegexedString(activated.content, regex_placement.WORLD_INFO,
-            { depth: activated.position === 4 ? (activated.depth ?? 4) : null, isMarkdown: false, isPrompt: true });
-        const prompt = await processedPreview(context, data);
-        assertSummaryActive();
-        if (!promptContainsText(prompt, expected)) throw new Error('总结已保存，但无法在最终提示词中确认正文；未隐藏消息。请检查预设、正则或模板处理后重试隐藏。');
-    } finally {
-        context.eventSource.removeListener(event, observe);
-    }
+    const expected = String(entry?.content ?? '').trim();
+    const archive = context.chatMetadata?.[MODULE_NAME];
+    if (!expected || entryMetadata(entry)?.archiveId !== archive?.archiveId) throw new Error('总结已保存，但不是当前聊天的正文；未隐藏消息。');
+    if (entryMetadata(currentSummaryEntry)?.archiveId !== archive.archiveId || currentSummaryEntry.content !== entry.content) currentSummaryEntry = entry;
+    if (!refreshMemoryInjection(context).text) throw new Error('总结已保存，但当前聊天暂时不能注入（可能正在准备分支或接续）；未隐藏消息。');
+    const data = await assemblePrompt(context);
+    assertSummaryActive();
+    const prompt = await processedPreview(context, data);
+    assertSummaryActive();
+    if (!promptContainsText(prompt, expected)) throw new Error('总结已保存，但无法在最终提示词中确认正文；未隐藏消息。请检查预设、正则或其他扩展是否删改了它，之后重试隐藏。');
 }
 
 function extractSummaryText(response) {
@@ -1118,7 +1068,7 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
         request.rawText = snapshot.text;
         if (activeRun !== task || !task) return;
         const text = stripReasoning(snapshot.text, reasoningTemplate);
-        rememberIncompleteDraft(archiveInfo.archive.archiveId, text, '生成曾中断或页面关闭；以下是最近收到的正文，尚未确认保存到世界书。', { immediate: false });
+        rememberIncompleteDraft(archiveInfo.archive.archiveId, text, '生成曾中断或页面关闭；以下是最近收到的正文，尚未确认保存到存档。', { immediate: false });
         task.stream = { ...task.stream, text, chars: text.length, thinking: snapshot.thinking,
             lastReceivedAt: snapshot.lastReceivedAt };
         if (Date.now() - progressUpdatedAt >= 200) {
@@ -1274,7 +1224,7 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
         request.rawText ??= extractSummaryText(response);
         if (request.coverage && !request.coverage.verified) {
             if (task) task.coverageBlocked = true;
-            throw new Error('无法核对最终请求中包含哪些聊天原文。本轮未写入总结，也没有新增隐藏。手改的世界书正文可以保留。请检查会改写请求的扩展，再手动重试。');
+            throw new Error('无法核对最终请求中包含哪些聊天原文。本轮未写入总结，也没有新增隐藏。手改的正文可以保留。请检查会改写请求的扩展，再手动重试。');
         }
         const text = stripReasoning(request.rawText, reasoningTemplate);
         request.failure ??= summaryOutputFailure(text);
@@ -1282,7 +1232,7 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
             throw new Error(`${request.failure}；未覆盖总结，也未隐藏消息。${text ? '可在当前聊天查看和导出未完成结果。' : ''}`);
         }
         if (!text) throw new Error(`${external ? '外部线路' : secondary ? '副 API' : '主 API'} 没有返回可保存的总结正文喵（可能只有推理内容）。旧楼层未隐藏。`);
-        rememberIncompleteDraft(archiveInfo.archive.archiveId, text, '正文已生成，尚未确认写入世界书。');
+        rememberIncompleteDraft(archiveInfo.archive.archiveId, text, '正文已生成，尚未确认写入存档。');
         return text;
     } catch (error) {
         const text = stripReasoning(request.rawText ?? '', reasoningTemplate);
@@ -1314,6 +1264,10 @@ function getSettings() {
     context.extensionSettings[MODULE_NAME] ??= {};
     settings = context.extensionSettings[MODULE_NAME];
     const previousPrompt = settings.prompt;
+    // 2.0: a depth chosen in the world-book era keeps its place.
+    if (settings.memoryPosition === undefined && settings.depth !== undefined && Number(settings.depth) !== DEFAULT_SETTINGS.depth) {
+        settings.memoryPosition = 'depth';
+    }
     for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
         if (settings[key] === undefined) {
             settings[key] = structuredClone(value);
@@ -1334,6 +1288,9 @@ function getSettings() {
     if (!Object.hasOwn(INSTRUCTION_POSITIONS, settings.instructionPosition)) settings.instructionPosition = 'tail';
     settings.instructionDepth = Math.min(10000, Math.max(0, Math.floor(Number(settings.instructionDepth) || 0)));
     if (![0, 1, 2].includes(settings.instructionRole)) settings.instructionRole = 0;
+    if (!['auto', 'top', 'depth'].includes(settings.memoryPosition)) settings.memoryPosition = 'auto';
+    settings.depth = Math.min(MEMORY_TOP_DEPTH, Math.max(0, Math.floor(Number(settings.depth) || 0)));
+    settings.memoryRole = [0, 1, 2].includes(Number(settings.memoryRole)) ? Number(settings.memoryRole) : 0;
     let migrated = false;
     if (!settings.prompts || typeof settings.prompts !== 'object' || Array.isArray(settings.prompts)) {
         settings.prompts = {
@@ -1456,13 +1413,10 @@ async function ensureArchive(context = getContext()) {
     }
     if (archive.chatIntegrity !== integrity || archive.chatId !== current.chatId) changed = true;
     archive.chatIntegrity = integrity;
-    // 1.8.2: a renamed book no longer wipes the cursor. readCurrentMemory looks
-    // for this chat in the new book: found → it takes over; missing → the memory
-    // counts as lost and the user picks a recovery. Renaming back reconnects.
-    if (archive.worldBookName && archive.worldBookName !== settings.worldBookName) {
-        if (archive.round > 0 && !archive.memoryLost) archive.bookMovedFrom ??= archive.worldBookName;
-        changed = true;
-    }
+    // 2.0: archives from the world-book era name their book here; the one-time
+    // move put their records in the store, so the name is simply updated.
+    if (archive.worldBookName !== STORE_NAME) changed = true;
+    delete archive.bookMovedFrom;
     if (!Number.isInteger(archive.lastSummarizedThrough)) {
         archive.lastSummarizedThrough = -1;
         changed = true;
@@ -1475,7 +1429,7 @@ async function ensureArchive(context = getContext()) {
         archive.autoTriggerArmed = true;
         changed = true;
     }
-    archive.worldBookName = settings.worldBookName;
+    archive.worldBookName = STORE_NAME;
     archive.cardKey = current.cardKey;
     archive.characterName = current.characterName;
     archive.chatId = current.chatId;
@@ -1560,37 +1514,89 @@ function settledArchive(context = getContext()) {
     return archiveTransition(archive, current, integrity) === 'same' ? { current, archive } : null;
 }
 
-// Stored entries always stay off. Each scan lights only this chat's entry on
-// the host's transient lore copy, so switching chats never rewrites the book.
-function lightCurrentMemory(lore) {
-    const settled = settings?.enabled ? settledArchive() : null;
-    let lit = false;
-    for (const key of ['globalLore', 'characterLore', 'chatLore', 'personaLore']) {
-        const entries = lore?.[key];
-        if (!Array.isArray(entries)) continue;
-        for (let i = 0; i < entries.length; i++) {
-            const meta = entryMetadata(entries[i]);
-            if (meta?.owner !== MODULE_NAME) continue;
-            const active = Boolean(!lit && settled && entries[i].world === settings.worldBookName
-                && meta.archiveId === settled.archive.archiveId && meta.cardKey === settled.current.cardKey
-                && String(entries[i].content ?? '').trim());
-            lit ||= active;
-            if (entries[i].constant !== active || entries[i].disable !== !active) {
-                entries[i] = { ...entries[i], constant: active, disable: !active };
-            }
-        }
+// ── 2.0 memory injection ───────────────────────────────────────────────────
+// What this chat may inject right now. The store copy loaded by the last chat
+// sync wins; until that sync finishes, the copy kept in the chat file stands in.
+let memoryResolvedArchive = null;
+let memoryInjection = { mode: 'none', text: '' };
+let macroFallbackNoticed = false;
+
+function currentMemoryText(context = getContext()) {
+    if (!settings?.enabled) return '';
+    const settled = settledArchive(context);
+    if (!settled) return '';
+    const { archive, current } = settled;
+    if (archive.memoryLost || archive.branch?.pending || archive.pendingContinuation) return '';
+    const meta = entryMetadata(currentSummaryEntry);
+    if (meta?.archiveId === archive.archiveId && meta.cardKey === current.cardKey) return String(currentSummaryEntry.content ?? '').trim();
+    if (memoryResolvedArchive === archive.archiveId) return '';
+    const backup = archive.memoryBackup;
+    return backup?.archiveId === archive.archiveId ? String(backup.content ?? '').trim() : '';
+}
+
+function presetUsesMemoryMacro(context = getContext()) {
+    if (context?.mainApi !== 'openai') return false;
+    const prompts = context.chatCompletionSettings?.prompts;
+    const token = `{{${MEMORY_MACRO}}}`;
+    return Array.isArray(prompts) && prompts.some(prompt => typeof prompt?.content === 'string' && prompt.content.includes(token));
+}
+
+function memoryPlacement(context) {
+    if (settings.memoryPosition === 'depth') return 'depth';
+    if (settings.memoryPosition === 'top') return 'top';
+    return presetUsesMemoryMacro(context) ? 'macro' : 'top';
+}
+
+// Runs before every generation, dry runs included. Synchronous and memory-only.
+function refreshMemoryInjection(context = getContext()) {
+    if (!context) return memoryInjection;
+    const raw = currentMemoryText(context);
+    const mode = raw ? memoryPlacement(context) : 'none';
+    memoryInjection = { mode, text: raw ? escapeMacros(raw) : '' };
+    if (typeof context.setExtensionPrompt === 'function') {
+        const inject = mode === 'top' || mode === 'depth';
+        const depth = mode === 'depth' ? Math.min(MEMORY_TOP_DEPTH, Math.max(0, Math.floor(Number(settings.depth) || 0))) : MEMORY_TOP_DEPTH;
+        const role = [0, 1, 2].includes(Number(settings.memoryRole)) ? Number(settings.memoryRole) : 0;
+        context.setExtensionPrompt(MEMORY_PROMPT_ID, inject ? memoryInjection.text : '', 1, depth, false, role);
+    }
+    return memoryInjection;
+}
+
+// {{meowSummary}}: only answers when the preset placement is in charge, so
+// choosing a fixed position never sends the memory twice.
+function memoryMacroValue() {
+    return memoryInjection.mode === 'macro' && memoryInjection.text ? `${MACRO_MARK}${memoryInjection.text}` : '';
+}
+
+function registerMemoryMacro(context = getContext()) {
+    if (typeof context?.registerMacro !== 'function') return;
+    try { context.registerMacro(MEMORY_MACRO, () => memoryMacroValue(), '喵喵大总结：当前聊天保存的大总结（没有时为空）。'); }
+    catch (error) { console.warn('[喵喵大总结] 注册宏失败', error); }
+}
+
+// CHAT_COMPLETION_PROMPT_READY: the preset may have dropped or disabled the
+// prompt that carried the macro. Then the memory goes in after the leading
+// system block, rather than silently missing.
+function onMemoryPromptReady(data) {
+    if (!Array.isArray(data?.chat)) return;
+    let seen = false;
+    mapMessageText(data.chat, text => {
+        const next = stripMacroMark(text);
+        if (next !== text) seen = true;
+        return next;
+    });
+    if (seen || memoryInjection.mode !== 'macro' || !memoryInjection.text) return;
+    let index = data.chat.findIndex(message => message?.role !== 'system');
+    if (index < 0) index = data.chat.length;
+    data.chat.splice(index, 0, { role: 'system', content: memoryInjection.text });
+    if (!macroFallbackNoticed && !data.dryRun) {
+        macroFallbackNoticed = true;
+        console.warn(`[喵喵大总结] 预设里的 {{${MEMORY_MACRO}}} 这次没有生效（条目可能被关掉了），大总结已改放在聊天记录前。`);
     }
 }
 
-function worldBookOption(name = settings.worldBookName) {
-    return [...document.querySelectorAll('#world_info option')].find(item => item.textContent?.trim() === name) ?? null;
-}
-
-// The same change event as a manual global-book selection: it updates Select2,
-// ST's selected_world_info and its saved settings synchronously.
-function mountWorldBookOption(option) {
-    option.selected = true;
-    option.parentElement.dispatchEvent(new Event('change', { bubbles: true }));
+function finalizeOutgoingText(value) {
+    return unescapeMacros(stripMacroMark(value));
 }
 
 // ST backs up chats but not world books, so the chat keeps a copy of its
@@ -1607,43 +1613,38 @@ function backupMemory(archive, entry) {
     return true;
 }
 
-// The whole book is gone. Keep the record of what the summary hid, reset the
+// The store file is gone. Keep the record of what the summary hid, reset the
 // cursor so later summaries cannot skip the lost floors, and wait for a choice.
 function markMemoryLost(context, archive) {
     if (archive.memoryLost) return false;
     rememberSummaryHides(context, archive, null);
     archive.memoryLost = { round: archive.round, coveredTo: archive.lastSummarizedThrough };
-    if (archive.bookMovedFrom && archive.bookMovedFrom !== settings.worldBookName) archive.memoryLost.book = archive.bookMovedFrom;
     reconcileDeletedMemory(archive, null);
     return true;
 }
 
-// Why this chat lost its memory: the book was deleted, or the setting now
-// points at another book (the summary still sits in the old one).
-function lostCause(archive) {
-    const from = archive?.memoryLost?.book;
-    return from && from !== settings.worldBookName
-        ? `世界书名称从“${from}”改成了“${settings.worldBookName}”（总结还在旧书里，改回原名就能自动接上）`
-        : '大总结世界书被删除了';
+function lostCause() {
+    return `${STORE_LABEL}文件不见了`;
 }
 
-// Runs on every send, so it reads only in-memory state and one DOM list.
+// Runs on every send, so it reads only in-memory state.
 function memoryBlockReason(context = getContext()) {
     const settled = settledArchive(context);
     // Only a copied archive (a fresh branch) has memory to wait for; a new chat has none.
     if (!settled) return pendingChatSync && context?.chatMetadata?.[MODULE_NAME]?.archiveId ? '正在准备当前聊天的总结，稍等一下再发送。' : '';
     const { archive } = settled;
     if (archive.branch?.pending) return '正在准备本分支的总结，稍等一下再发送。';
-    if (!archive.memoryLost && archive.round > 0) {
-        const option = worldBookOption();
-        if (option && !option.selected) {
-            mountWorldBookOption(option);
-            notify('info', `世界书“${settings.worldBookName}”被取消了全局启用，已重新启用。`, '喵喵大总结', { preventDuplicates: true });
-        } else if (!option && !context.getWorldInfoNames?.()?.includes(settings.worldBookName) && markMemoryLost(context, archive)) {
-            currentSummaryEntry = null;
-            context.saveMetadataDebounced?.();
-            syncActionState();
-        }
+    // A chat summarized before 1.8.0 has no copy in its own file: it waits for the one-time move.
+    const ownCopy = archive.memoryBackup?.archiveId === archive.archiveId;
+    if (!settings.legacyMigration && archive.round > 0 && !ownCopy) {
+        return legacyMigrationPending || !legacyMigrationError ? '正在把旧世界书里的大总结搬进插件存档，稍等一下再发送。'
+            : `旧世界书里的大总结还没搬完（${legacyMigrationError}），为免模型失忆暂停发送。请刷新页面重试。`;
+    }
+    // Opened for the first time since 2.0 and its file has no copy yet: wait for the read.
+    if (archive.round > 0 && !ownCopy && !archive.memoryLost && memoryResolvedArchive !== archive.archiveId
+        && entryMetadata(currentSummaryEntry)?.archiveId !== archive.archiveId) {
+        return pendingChatSync ? '正在读取当前聊天的总结，稍等一下再发送。'
+            : '这个聊天的总结还没读到，为免模型失忆暂停发送。请点这里打开喵喵大总结，刷新存档状态。';
     }
     return archive.memoryLost ? `${lostCause(archive)}，这个聊天的总结已丢失，旧楼层仍隐藏着。为免模型失忆，已暂停发送：请点这里打开喵喵大总结，选择恢复方式。` : '';
 }
@@ -1657,10 +1658,10 @@ async function restoreMemoryBackup() {
     archiveEditInProgress = true;
     lockSending();
     try {
-        const data = await ensureWorldBook(context);
+        const data = await ensureStore(context);
         if (!isSameArchive(getContext(), archiveInfo, context.characterId)) throw new Error('聊天已切换，请回到原聊天再恢复。');
         if (listOwnedEntries(data).some(entry => entryMetadata(entry)?.archiveId === backup.archiveId)) {
-            throw new Error('世界书里已经有这个聊天的总结，请点刷新世界书状态。');
+            throw new Error('存档里已经有这个聊天的总结，请点刷新存档状态。');
         }
         let uid = 0;
         while (Object.hasOwn(data.entries, uid)) uid += 1;
@@ -1670,15 +1671,13 @@ async function restoreMemoryBackup() {
             characterName: archiveInfo.characterName, chatId: archiveInfo.chatId, chatName: archiveInfo.chatName,
             chatIntegrity: archiveInfo.archive.chatIntegrity, ...range, updatedAt: new Date().toISOString(), records: [record] };
         data.entries[uid] = buildSummaryEntry(uid, content, meta);
-        const saved = await saveVerifiedBook(context, settings.worldBookName, data,
+        const saved = await saveVerifiedBook(context, data,
             book => book?.entries?.[uid]?.content === content && entryMetadata(book.entries[uid])?.archiveId === archiveId);
-        if (!isSameArchive(getContext(), archiveInfo, context.characterId)) throw new Error('聊天已切换，总结已写回世界书，回到原聊天后会自动读取。');
+        if (!isSameArchive(getContext(), archiveInfo, context.characterId)) throw new Error('聊天已切换，总结已写回存档，回到原聊天后会自动读取。');
         delete archiveInfo.archive.memoryLost;
         reconcileArchiveMetadata(archiveInfo.archive, saved.entries[uid]);
         currentSummaryEntry = saved.entries[uid];
         await context.saveMetadata?.();
-        await activateWorldBook(context);
-        context.reloadWorldInfoEditor?.(settings.worldBookName);
         const done = '已从聊天存档恢复总结，可以继续聊天了。';
         setStatus(done);
         notify('success', done);
@@ -1704,36 +1703,6 @@ async function acceptMemoryLoss() {
     await context.saveMetadata?.();
     setStatus('已放弃丢失的总结，可以继续聊天。');
     syncActionState();
-}
-
-let worldBookEditRevision = 0;
-async function onWorldBookUpdated(name) {
-    if (!settings.enabled || name !== settings.worldBookName || sendLockDepth) return;
-    const context = getContext();
-    const archive = context?.chatMetadata?.[MODULE_NAME];
-    if (!archive?.archiveId) return;
-    const previousEntry = currentSummaryEntry;
-    const revision = ++worldBookEditRevision;
-    // Some hosts emit the event without checking the save response. Read back
-    // the actual entry before displaying its text as the current memory.
-    try {
-        const data = await readWorldBookData(context, name);
-        if (revision !== worldBookEditRevision || !settings.enabled || name !== settings.worldBookName || sendLockDepth
-            || getContext()?.chatMetadata?.[MODULE_NAME] !== archive || previousEntry !== currentSummaryEntry) return;
-        const latest = listOwnedEntries(data).find(entry => entryMetadata(entry)?.archiveId === archive.archiveId
-            && entryMetadata(entry)?.cardKey === archive.cardKey) ?? null;
-        if (entryMetadata(previousEntry)?.archiveId === archive.archiveId && previousEntry.content?.trim() && !latest?.content?.trim()) {
-            rememberSummaryHides(context, archive, entryMetadata(previousEntry).lastOperation);
-            reconcileDeletedMemory(archive, null);
-            context.saveMetadataDebounced?.();
-        }
-        if (backupMemory(archive, latest)) context.saveMetadataDebounced?.();
-        currentSummaryEntry = latest;
-        syncActionState();
-        if (currentTab === 'directory') await renderDirectory();
-    } catch (error) {
-        console.warn('[喵喵大总结] 未能刷新已编辑的世界书正文', error);
-    }
 }
 
 function buildSummaryEntry(uid, content, meta, existingEntry) {
@@ -1823,59 +1792,46 @@ function isSameArchive(context, archiveInfo, characterId) {
         && context.chatMetadata?.[MODULE_NAME]?.archiveId === archiveInfo.archive.archiveId);
 }
 
-async function ensureWorldBook(context = getContext()) {
-    const name = String(settings.worldBookName ?? '').trim();
-    if (!name) throw new Error('请先填写大总结世界书名称。');
-    if (/[\\/:*?"<>|\x00-\x1f]/.test(name) || /[. ]$/.test(name)) {
-        throw new Error('世界书名称包含不支持的文件名字符，请修改后重试。');
-    }
-
-    if (typeof context?.updateWorldInfoList !== 'function') {
-        throw new Error('当前 SillyTavern 没有提供世界书列表接口，请更新到稳定版后重试。');
-    }
-
-    if (worldBookPreparations.has(name)) return await worldBookPreparations.get(name);
-    const preparation = prepareWorldBook(context, name);
-    worldBookPreparations.set(name, preparation);
+// The store file is created by the first save. Concurrent first saves share
+// one preparation so two callers never race to create it.
+async function ensureStore(context = getContext()) {
+    if (storePreparation) return await storePreparation;
+    const preparation = prepareStore(context);
+    storePreparation = preparation;
     try {
         return await preparation;
     } finally {
-        if (worldBookPreparations.get(name) === preparation) worldBookPreparations.delete(name);
+        if (storePreparation === preparation) storePreparation = null;
     }
 }
 
-// ST's list refresh (/api/settings/get) returns the whole settings bundle,
-// every preset included, so it can be tens of MB. Trust the live list and only
-// refresh on a miss. /worldinfo/get returns an empty dummy book for a missing
-// file, so a miss must be confirmed by a fresh list before creating anything.
-async function hasWorldBook(context, name) {
-    if ((await worldInfoNames(context)).includes(name)) return true;
-    await context.updateWorldInfoList();
-    return (await worldInfoNames(context)).includes(name);
-}
-
-async function prepareWorldBook(context, name, { create = true, readOnly = false } = {}) {
+async function prepareStore(context, { create = true, readOnly = false } = {}) {
     if (!settings.enabled && !readOnly) return null;
     if (readOnly) create = false;
     const revision = enabledRevision;
-    const listed = await hasWorldBook(context, name);
+    const data = await readStoreData(context);
     if ((!settings.enabled && !readOnly) || revision !== enabledRevision) return null;
-    if (!listed) {
-        if (!create) return null;
-        await context.saveWorldInfo(name, { entries: {} }, true);
-        if (!settings.enabled || revision !== enabledRevision) return null;
-        await context.updateWorldInfoList();
-        if (!settings.enabled || revision !== enabledRevision) return null;
-        if (!(await worldInfoNames(context)).includes(name)) {
-            throw new Error(`酒馆没有确认创建世界书“${name}”。请查看控制台或服务器日志后重试。`);
-        }
-    }
-
-    return await readWorldBookData(context, name);
+    if (data || !create) return data;
+    const empty = { entries: {} };
+    await writeStoreData(context, empty);
+    if (!settings.enabled || revision !== enabledRevision) return null;
+    return await readStoreData(context) ?? (() => { throw new Error(`酒馆没有确认创建${STORE_LABEL}，请查看控制台或服务器日志后重试。`); })();
 }
 
-async function readWorldBookData(context, name) {
-    return await readWorldBook(context, name, { signal: activeRun?.controller?.signal });
+async function readStoreData(context) {
+    return await readStore(context, { signal: activeRun?.controller?.signal });
+}
+
+async function writeStoreData(context, data) {
+    if (data?.deleted) {
+        // A new summary for a removed archive (deleted, then summarized again) lifts its mark.
+        for (const entry of listOwnedEntries(data)) delete data.deleted[entryMetadata(entry)?.archiveId];
+    }
+    await writeStore(context, data, { signal: activeRun?.controller?.signal });
+}
+
+async function saveVerifiedBook(context, data, verify, options = {}) {
+    return await saveVerifiedStore(context, data, verify, { signal: activeRun?.controller?.signal, ...options });
 }
 
 async function initializeBranchArchive(context, archiveInfo, data) {
@@ -1898,7 +1854,7 @@ async function initializeBranchArchive(context, archiveInfo, data) {
         data.entries[uid] = { ...structuredClone(parent), uid, content, constant: false, disable: true,
             comment: `喵喵大总结 · ${archiveInfo.characterName} · ${archiveInfo.chatName}`.slice(0, 100),
             extensions: { ...parent.extensions, [ENTRY_MARKER]: metadata } };
-        await saveVerifiedBook(context, settings.worldBookName, data, saved =>
+        await saveVerifiedBook(context, data, saved =>
             saved.entries[uid]?.content === content && entryMetadata(saved.entries[uid])?.archiveId === metadata.archiveId,
             { signal: activeRun?.controller?.signal });
     }
@@ -1947,14 +1903,14 @@ async function carrySummary(entry, { intoCurrent = false } = {}) {
     const context = getContext();
     const source = getCharacterAndChat(context);
     const meta = entryMetadata(entry);
-    const bookName = settings.worldBookName;
+    const bookName = STORE_NAME;
     if (!settings.enabled || sendLockDepth || archiveEditInProgress || !source
         || !meta || meta.cardKey !== source.cardKey || !entry.content?.trim()) return;
     if (intoCurrent && !canImportInto(context)) return;
     if (!intoCurrent && typeof context.openCharacterChat !== 'function') throw new Error('当前酒馆缺少打开单人聊天接口。');
     const revision = enabledRevision;
     const originalArchiveId = context.chatMetadata?.[MODULE_NAME]?.archiveId;
-    const stillHere = () => settings.enabled && enabledRevision === revision && settings.worldBookName === bookName
+    const stillHere = () => settings.enabled && enabledRevision === revision && STORE_NAME === bookName
         && getCharacterAndChat()?.cardKey === source.cardKey && getCharacterAndChat()?.chatId === source.chatId
         && getContext()?.chatMetadata?.[MODULE_NAME]?.archiveId === originalArchiveId;
     archiveEditInProgress = true;
@@ -1967,7 +1923,7 @@ async function carrySummary(entry, { intoCurrent = false } = {}) {
         if (native.is_send_press || native.isGenerating?.() || (context.streamingProcessor && !context.streamingProcessor.isFinished)) {
             throw new Error('请等本轮回复结束后再导入总结。');
         }
-        const book = await prepareWorldBook(context, bookName, { create: false });
+        const book = await prepareStore(context, { create: false });
         if (!stillHere()) return;
         const saved = book?.entries?.[entry.uid];
         if (!saved?.content?.trim() || entryMetadata(saved)?.archiveId !== meta.archiveId
@@ -2005,18 +1961,19 @@ async function carrySummary(entry, { intoCurrent = false } = {}) {
     if (getCharacterAndChat()?.chatId === chatName && getCharacterAndChat()?.cardKey === source.cardKey) {
         if (entryMetadata(currentSummaryEntry)?.archiveId === archiveId && !getContext().chatMetadata?.[MODULE_NAME]?.pendingContinuation) {
             notify('success', '已导入独立的总结，可以接着聊了。');
-        } else notify('warning', '独立总结尚未确认，请刷新世界书状态或重新打开这份聊天。');
+        } else notify('warning', '独立总结尚未确认，请刷新存档状态或重新打开这份聊天。');
     }
 }
 
 function stageContinuation(info, data) {
     const seed = info?.archive.pendingContinuation;
-    if (!seed || seed.id !== info.archive.archiveId || seed.cardKey !== info.cardKey || seed.bookName !== settings.worldBookName
+    // Seeds written before 2.0 name the old world book; they carry the same text.
+    if (!seed || seed.id !== info.archive.archiveId || seed.cardKey !== info.cardKey
         || typeof seed.content !== 'string' || !seed.content.trim()) return false;
     const existing = listOwnedEntries(data).find(entry => entryMetadata(entry)?.archiveId === seed.id);
     if (existing) {
         if (entryMetadata(existing)?.cardKey !== info.cardKey || !archiveRecords(existing).some(record => record.id === seed.id && record.operation === 'carry')) {
-            throw new Error('接续聊天的总结标识已被其他记录使用，请检查世界书。');
+            throw new Error('接续聊天的总结标识已被其他记录使用，请检查存档。');
         }
         return true;
     }
@@ -2032,61 +1989,112 @@ function stageContinuation(info, data) {
     return true;
 }
 
-async function updateWorldBookStatus({ refresh = true } = {}) {
-    const context = getContext();
-    if (!context || !ui) return;
-    const label = ui.querySelector('.als-book-status');
-    if (!settings.enabled) {
-        if (label) label.textContent = '插件已关闭喵';
-        return;
-    }
-    const revision = enabledRevision;
-    const bookName = settings.worldBookName;
-    const stillCurrent = () => settings.enabled && revision === enabledRevision && bookName === settings.worldBookName;
-    try {
-        if (refresh) await context.updateWorldInfoList();
-        if (!stillCurrent()) return;
-        const exists = (await worldInfoNames(context)).includes(bookName);
-        if (!stillCurrent()) return;
-        const mounted = [...document.querySelectorAll('#world_info option')]
-            .some(option => option.textContent?.trim() === bookName && option.selected);
-        label.textContent = !exists ? '还没建好喵 · 首次总结会自动创建并全局启用'
-            : mounted ? '世界书建好并全局启用啦喵' : '世界书建好啦喵 · 下次总结会自动全局启用';
-    } catch (error) {
-        if (!stillCurrent()) return;
-        label.textContent = meowText(`无法读取世界书状态：${error.message}`);
-    }
+function updateWorldBookStatus() {
+    const label = ui?.querySelector('.als-book-status');
+    if (!label) return;
+    if (!settings.enabled) { label.textContent = '插件已关闭喵'; return; }
+    const moved = settings.legacyMigration;
+    label.textContent = legacyMigrationError ? `旧世界书里的总结还没搬完：${legacyMigrationError}`
+        : moved?.count ? `总结存在插件自己的存档里，跟着聊天走喵 · 已从世界书「${moved.from}」搬来 ${moved.count} 份`
+            : '总结存在插件自己的存档里，跟着聊天走喵';
+    syncLegacyBookUi();
 }
 
-async function activateWorldBook(context = getContext()) {
-    if (!settings.enabled) return;
-    const revision = enabledRevision;
-    const name = settings.worldBookName;
-    // Already mounted is the normal case: no list refresh.
-    let option = worldBookOption(name);
-    if (!option) {
-        await context.updateWorldInfoList?.();
-        if (!settings.enabled || revision !== enabledRevision) return;
-        option = worldBookOption(name);
-    }
-    if (!option) throw new Error(`世界书“${name}”已保存，但未出现在全局世界书列表中。请刷新酒馆后重试。`);
-    if (option.selected) return;
-    mountWorldBookOption(option);
-    // Rebuild the options from ST's state to confirm the selection persisted.
-    await context.updateWorldInfoList?.();
-    option = worldBookOption(name);
-    if (!option?.selected) {
-        throw new Error(`世界书“${name}”已创建，但没有成功挂载到全局世界书。请在酒馆顶部的全局世界书列表中手动启用一次。`);
+// ── 2.0 one-time move out of the world book ───────────────────────────────
+// The old book's entries were always stored switched off and lit only by 1.x
+// during each scan, so once copied they go quiet on their own. The book is
+// left untouched as a backup; the user may unmount or delete it.
+let legacyMigrationPending = false;
+let legacyMigrationError = '';
+let legacyMigrationRun = null;
+
+function legacyBookOption(name) {
+    return [...document.querySelectorAll?.('#world_info option') ?? []].find(item => item.textContent?.trim() === name) ?? null;
+}
+
+function syncLegacyBookUi() {
+    const box = ui?.querySelector('.als-legacy-book');
+    if (!box) return;
+    const name = settings.legacyMigration?.from;
+    const option = name ? legacyBookOption(name) : null;
+    box.hidden = !option?.selected;
+    if (!box.hidden) setUiText('.als-legacy-book-text', `旧的「${name}」已经用不上了：里面的总结都搬进了插件存档，它自己不会再注入任何内容。可以取消它的全局启用；想彻底清掉的话，在酒馆的世界书里删除它即可（不影响现有总结）。`);
+}
+
+function releaseLegacyBook() {
+    const name = settings.legacyMigration?.from;
+    const option = name ? legacyBookOption(name) : null;
+    if (!option?.selected) return syncLegacyBookUi();
+    // The same change event as unticking it in the global world-info list.
+    option.selected = false;
+    option.parentElement.dispatchEvent(new Event('change', { bubbles: true }));
+    notify('success', `已取消「${name}」的全局启用。`);
+    syncLegacyBookUi();
+}
+
+function ensureLegacyMigration() {
+    if (settings.legacyMigration) return Promise.resolve();
+    legacyMigrationRun ??= migrateLegacyBook().finally(() => { legacyMigrationRun = null; });
+    return legacyMigrationRun;
+}
+
+async function migrateLegacyBook() {
+    const context = getContext();
+    const name = String(settings.worldBookName ?? '').trim() || LEGACY_BOOK_NAME;
+    legacyMigrationPending = true;
+    legacyMigrationError = '';
+    try {
+        let names = [];
+        try { names = await worldInfoNames(context); }
+        catch { names = []; }
+        let moved = 0;
+        if (names.includes(name)) {
+            setStatus('正在把旧世界书里的大总结搬进插件存档…');
+            const legacy = await readWorldBook(context, name);
+            const owned = listOwnedEntries(legacy);
+            if (owned.length) {
+                const store = await readStoreData(context) ?? { entries: {} };
+                const present = new Set(listOwnedEntries(store).map(entry => entryMetadata(entry)?.archiveId));
+                const wanted = new Set();
+                let uid = 0;
+                for (const entry of owned) {
+                    const id = entryMetadata(entry)?.archiveId;
+                    // Already here (another device moved it first) or removed on purpose: keep the store's word.
+                    if (!id || present.has(id) || store.deleted?.[id]) continue;
+                    while (Object.hasOwn(store.entries, uid)) uid += 1;
+                    store.entries[uid] = { ...structuredClone(entry), uid, constant: false, disable: true };
+                    wanted.add(id);
+                }
+                moved = wanted.size;
+                if (moved) {
+                    await saveVerifiedBook(context, store, saved => {
+                        const ids = new Set(listOwnedEntries(saved).map(entry => entryMetadata(entry)?.archiveId));
+                        return [...wanted].every(id => ids.has(id));
+                    });
+                }
+            }
+        }
+        settings.legacyMigration = { from: names.includes(name) ? name : null, count: moved, at: new Date().toISOString() };
+        // If this save is lost, the next start simply finds everything already moved.
+        persistSettingsNow().catch(error => console.warn('[喵喵大总结] 搬家记录未能立即保存：', error));
+        if (moved) notify('success', `已把 ${moved} 份大总结从世界书「${name}」搬进插件存档。旧世界书不会再注入，可以在设置里取消它的全局启用。`, '喵喵大总结 2.0', { timeOut: 12000 });
+    } catch (error) {
+        legacyMigrationError = error.message;
+        console.error('[喵喵大总结] 旧世界书搬家失败：', error);
+        notify('error', `旧世界书里的大总结还没搬完：${error.message} 刷新页面会自动重试；旧世界书没有改动。`, '喵喵大总结', { timeOut: 15000 });
+    } finally {
+        legacyMigrationPending = false;
+        updateWorldBookStatus();
     }
 }
 
 // Summary-time maintenance of the stored entries: legacy cleanup, titles, and
-// every entry stored off (lightCurrentMemory turns this chat's entry on).
+// every entry stored off (the store is never scanned by the host).
 async function prepareArchiveEntries(archiveId, { reconcileCursor = false, bookData } = {}) {
     const context = getContext();
-    if (!settings.enabled || !context || !settings.worldBookName) return;
+    if (!settings.enabled || !context || !STORE_NAME) return;
     const revision = enabledRevision;
-    const data = bookData ?? await ensureWorldBook(context);
+    const data = bookData ?? await ensureStore(context);
     const identity = getCharacterAndChat(context);
     const stillCurrent = () => {
         if (!settings.enabled || revision !== enabledRevision) return false;
@@ -2139,20 +2147,17 @@ async function prepareArchiveEntries(archiveId, { reconcileCursor = false, bookD
 
     if (!stillCurrent()) return false;
     if (changed) {
-        await context.saveWorldInfo(settings.worldBookName, data, true);
-        const persisted = await readWorldBookData(context, settings.worldBookName);
+        await writeStoreData(context, data);
+        const persisted = await readStoreData(context);
         if (!persisted || listOwnedEntries(persisted).length !== owned.length || owned.some(entry => {
             const saved = persisted.entries[entry.uid];
             return !saved || saved.content !== entry.content || saved.preventRecursion !== true
                 || saved.constant !== entry.constant || saved.disable !== entry.disable
                 || JSON.stringify(entryMetadata(saved)) !== JSON.stringify(entryMetadata(entry));
-        })) throw new Error('世界书条目更新后未能读回确认，已停止总结。');
+        })) throw new Error('存档更新后未能读回确认，已停止总结。');
     }
     if (!stillCurrent()) return false;
-    await activateWorldBook(context);
-    if (!stillCurrent()) return false;
-    context.reloadWorldInfoEditor?.(settings.worldBookName);
-    void updateWorldBookStatus({ refresh: false });
+    updateWorldBookStatus();
     currentSummaryEntry = latest ?? null;
     syncActionState();
 
@@ -2313,8 +2318,7 @@ function cancelCurrentTask() {
 async function updateSavedOperation(context, archiveInfo, operationId, mutate) {
     assertSummaryActive();
     if (!isSameArchive(getContext(), archiveInfo, context.characterId)) throw new Error('聊天已切换，停止后续操作。');
-    const bookName = archiveInfo.archive.worldBookName;
-    const data = await readWorldBookData(context, bookName);
+    const data = await readStoreData(context);
     const entry = listOwnedEntries(data).find(item => entryMetadata(item)?.archiveId === archiveInfo.archive.archiveId);
     const journal = entryMetadata(entry)?.lastOperation;
     if (!journal || journal.id !== operationId || textDigest(String(entry.content ?? '')) !== journal.resultDigest) {
@@ -2324,10 +2328,9 @@ async function updateSavedOperation(context, archiveInfo, operationId, mutate) {
     if (!isSameArchive(getContext(), archiveInfo, context.characterId)) throw new Error('聊天已切换，停止后续操作。');
     mutate(entry);
     const expected = JSON.stringify(entry);
-    await saveVerifiedBook(context, bookName, data, saved => JSON.stringify(saved.entries[entry.uid]) === expected,
+    await saveVerifiedBook(context, data, saved => JSON.stringify(saved.entries[entry.uid]) === expected,
         { signal: activeRun?.controller?.signal });
     currentSummaryEntry = entry;
-    context.reloadWorldInfoEditor?.(bookName);
     return entry;
 }
 
@@ -2360,20 +2363,20 @@ async function restoreOrphanedMessages() {
     const archiveInfo = await ensureArchive(context);
     if (!archiveInfo || !isSameArchive(getContext(), archiveInfo, context.characterId) || sendLockDepth) return false;
     const { archive, chatId } = archiveInfo;
-    const bookName = settings.worldBookName;
+    const bookName = STORE_NAME;
     const visibilityRevision = manualVisibilityRevision;
     const check = () => {
         const live = getContext();
-        if (!settings.enabled || settings.worldBookName !== bookName || manualVisibilityRevision !== visibilityRevision
+        if (!settings.enabled || STORE_NAME !== bookName || manualVisibilityRevision !== visibilityRevision
             || live?.chat !== context.chat || !isSameArchive(live, archiveInfo, context.characterId)) {
-            throw new Error('聊天、世界书或楼层状态已变化，请重新确认。');
+            throw new Error('聊天、存档或楼层状态已变化，请重新确认。');
         }
     };
     archiveEditInProgress = true;
     lockSending();
     try {
         if (!await waitForCurrentGeneration(context, chatId)) throw new Error('当前生成尚未结束，请稍后再试。');
-        const data = await prepareWorldBook(context, bookName, { create: false, readOnly: true });
+        const data = await prepareStore(context, { create: false, readOnly: true });
         check();
         const entry = listOwnedEntries(data).find(item => entryMetadata(item)?.archiveId === archive.archiveId);
         if (entry?.content?.trim()) throw new Error('当前聊天已有已保存的总结，请在「恢复与撤销」中恢复本轮原文。');
@@ -2423,13 +2426,13 @@ async function recoverLatestSummary(action) {
     let undoAttempted = false;
     try {
         if (!await waitForCurrentGeneration(context, archiveInfo.chatId)) throw new Error('当前生成尚未结束，请稍后再试。');
-        const data = await readWorldBookData(context, settings.worldBookName);
+        const data = await readStoreData(context);
         const entry = listOwnedEntries(data).find(item => entryMetadata(item)?.archiveId === archiveInfo.archive.archiveId);
         const journal = entryMetadata(entry)?.lastOperation;
         if (!journal) throw new Error('这条旧记录没有恢复信息；新版本生成的总结支持恢复。');
         if (textDigest(String(entry.content ?? '')) !== journal.resultDigest) {
             currentSummaryEntry = entry;
-            throw new Error('世界书正文已经手动修改。可在「查看完整记忆」核对，之后继续总结会沿用这版正文。旧操作已停止。');
+            throw new Error('总结正文已经手动修改。可在「查看完整记忆」核对，之后继续总结会沿用这版正文。旧操作已停止。');
         }
         const check = () => {
             assertSummaryActive();
@@ -2514,7 +2517,7 @@ async function recoverLatestSummary(action) {
             context.saveMetadataDebounced?.();
         }
         const message = combined && undoCommitted ? `总结已撤销，原文恢复未完成：${error.message}。可继续恢复本次原文。`
-            : combined && undoAttempted ? `撤销结果尚未确认，未继续恢复原文：${error.message}。请刷新世界书状态后重试。` : error.message;
+            : combined && undoAttempted ? `撤销结果尚未确认，未继续恢复原文：${error.message}。请刷新存档状态后重试。` : error.message;
         notify('warning', message);
         setStatus(message);
     } finally {
@@ -2607,7 +2610,7 @@ async function generateResumableSummary(context, { archiveId, sourceChat, source
     assertSummaryActive();
     const signatureParts = [sourceDigest, sourceChat.map(message => Boolean(message?.is_system)),
         beforeRevision, operation, mode, prompt, keepRecent, compressTarget, settings.inputCap, settings.inputCapTokens, settings.apiMode, settings.secondaryUrl, settings.secondaryModel,
-        settings.instructionPosition, settings.instructionDepth, settings.instructionRole, settings.worldBookName, summaryConnectionSignature(context)];
+        settings.instructionPosition, settings.instructionDepth, settings.instructionRole, STORE_NAME, summaryConnectionSignature(context)];
     if (resolvedRoute) {
         const { route, fields } = resolvedRoute;
         signatureParts.push(route.id, fields.chat_completion_source, fields.model, fields.custom_url, fields.reverse_proxy,
@@ -2682,7 +2685,7 @@ async function generateResumableSummary(context, { archiveId, sourceChat, source
         }
         activeRun.compression = measurement;
     }
-    rememberIncompleteDraft(archiveId, summary, '正文已生成，尚未确认写入世界书；继续总结会重试保存。');
+    rememberIncompleteDraft(archiveId, summary, '正文已生成，尚未确认写入存档；继续总结会重试保存。');
     return summary;
 }
 
@@ -2707,7 +2710,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
     if (!canSummarize(context, !manual)) {
         if (manual) {
             const message = context.chatMetadata?.[MODULE_NAME]?.pendingContinuation
-                ? '接续记忆尚未写入，请刷新世界书状态。' : '请填写总结提示词。';
+                ? '接续记忆尚未写入，请刷新存档状态。' : '请填写总结提示词。';
             setStatus(message);
             notify('warning', message);
         }
@@ -2762,10 +2765,10 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         const archiveInfo = await ensureArchive(context);
         if (!archiveInfo) return;
         activeRun.archiveId = archiveInfo.archive.archiveId;
-        const initialBook = await ensureWorldBook(context);
+        const initialBook = await ensureStore(context);
         const initializingBranch = Boolean(archiveInfo.archive.branch?.pending);
         await initializeBranchArchive(context, archiveInfo, initialBook);
-        const activationBook = initializingBranch ? await readWorldBookData(context, settings.worldBookName) : initialBook;
+        const activationBook = initializingBranch ? await readStoreData(context) : initialBook;
         await prepareArchiveEntries(archiveInfo.archive.archiveId, { reconcileCursor: true, bookData: activationBook });
         assertSummaryActive();
         if (!isSameArchive(getContext(), archiveInfo, context.characterId)) {
@@ -2780,7 +2783,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         if (pendingJob && (pendingJob.invalid || pendingJob.operation !== operation || pendingJob.modeOverride !== modeOverride)) {
             throw new Error('此存档有未完成的总结，请先继续或放弃进度。');
         }
-        if (archiveInfo.archive.pendingSummarySave) throw new Error('上次保存结果尚未确认，请先刷新世界书状态。');
+        if (archiveInfo.archive.pendingSummarySave) throw new Error('上次保存结果尚未确认，请先刷新存档状态。');
         const sourceEnd = pendingJob?.sourceEnd ?? context.chat.length - 1;
         if (sourceEnd >= context.chat.length) throw new Error('原文已删除，请放弃旧进度后重新总结。');
         const sourceChat = context.chat.slice(0, sourceEnd + 1);
@@ -2804,7 +2807,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         const keepRecent = Math.max(1, Math.floor(Number(settings.keepRecent) || 1));
         const checkpoint = operation === 'rebuild' ? memoryUpdateCheckpoint(archiveRecords(beforeEntry ?? {}), sourceChat) : null;
         if (operation === 'rebuild' && !checkpoint) {
-            const message = '没有可复用的有效旧总结，本次未调用模型，也不会全量重跑历史。可在世界书中手动修正总结，或选择保留现有总结继续使用。';
+            const message = '没有可复用的有效旧总结，本次未调用模型，也不会全量重跑历史。可在「记忆记录」里直接修改总结，或选择保留现有总结继续使用。';
             setStatus(message);
             notify('warning', message);
             return false;
@@ -2881,8 +2884,8 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         }
 
         updateTaskStage('saving');
-        showProgress('大总结已返回，正在保存世界书…');
-        const data = await ensureWorldBook(latestContext);
+        showProgress('大总结已返回，正在保存…');
+        const data = await ensureStore(latestContext);
         assertSummaryActive();
         if (!isSameArchive(getContext(), archiveInfo, context.characterId)
             || !messageRangeMatches(getContext().chat, sourceSnapshot)) {
@@ -2893,7 +2896,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         const existingEntry = all.find(entry => entryMetadata(entry)?.archiveId === archiveInfo.archive.archiveId);
         if (entryRevision(existingEntry, ENTRY_MARKER) !== beforeRevision) {
             currentSummaryEntry = existingEntry ?? null;
-            throw new Error('生成期间世界书记录已改变，本次结果未写入。请核对当前正文，放弃旧进度后重新总结。');
+            throw new Error('生成期间存档记录已改变，本次结果未写入。请核对当前正文，放弃旧进度后重新总结。');
         }
         const previousRecords = existingEntry ? archiveRecords(existingEntry) : [];
         const previousRound = Math.max(
@@ -2956,13 +2959,13 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
             entry.preventRecursion = true;
         }
         activeRun.saveAttempted = true;
-        await latestContext.saveWorldInfo(settings.worldBookName, data, true);
-        const persistedBook = await readWorldBookData(latestContext, settings.worldBookName);
+        await writeStoreData(latestContext, data);
+        const persistedBook = await readStoreData(latestContext);
         const persistedEntry = persistedBook?.entries?.[uid];
         if (persistedEntry?.content !== expectedContent || persistedEntry?.preventRecursion !== true
             || entryMetadata(persistedEntry)?.archiveId !== meta.archiveId
             || entryMetadata(persistedEntry)?.records?.at(-1)?.content !== String(summary).trim()) {
-            throw new Error('大总结未能从世界书读回确认，楼层尚未隐藏。');
+            throw new Error('大总结未能从存档读回确认，楼层尚未隐藏。');
         }
         summaryCommitted = true;
         activeRun.committed = true;
@@ -2971,10 +2974,9 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         if (incompleteResults.has(archiveInfo.archive.archiveId)) removeIncompleteDraft(archiveInfo.archive.archiveId);
         showProgress('大总结保存成功，正在处理旧楼层…');
         assertSummaryActive();
-        latestContext.reloadWorldInfoEditor?.(settings.worldBookName);
 
         if (!isSameArchive(getContext(), archiveInfo, context.characterId)) {
-            console.warn('[自动大总结] 世界书已保存，但聊天存档已经切换；没有修改楼层可见状态。');
+            console.warn('[自动大总结] 存档已保存，但聊天存档已经切换；没有修改楼层可见状态。');
             notify('info', '大总结保存成功；聊天已切换，没有隐藏楼层。', '喵喵大总结');
             return;
         }
@@ -2988,7 +2990,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         delete currentArchive.coverageBlocked;
         delete currentArchive.undoAtLength;
         if (operation === 'rebuild' && currentArchive.branch) currentArchive.branch.needsRebuild = false;
-        currentArchive.worldBookName = settings.worldBookName;
+        currentArchive.worldBookName = STORE_NAME;
         backupMemory(currentArchive, persistedEntry);
         await latestContext.saveMetadata?.();
         if (settings.pendingRetries.includes(archiveInfo.archive.archiveId)) {
@@ -3091,7 +3093,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
                 && live.chatMetadata?.[MODULE_NAME]?.archiveId === activeRun.archiveId) {
                 live.chatMetadata[MODULE_NAME].pendingSummarySave = true;
             }
-            setStatus('保存请求已发出，但读回确认尚未完成；未自动隐藏消息。请点击世界书刷新按钮或重新打开当前聊天确认记录。');
+            setStatus('保存请求已发出，但读回确认尚未完成；未自动隐藏消息。请点击存档刷新按钮或重新打开当前聊天确认记录。');
         }
         if (!summaryCommitted && !activeRun?.saveAttempted && settings.enabled) {
             const live = getContext();
@@ -3140,6 +3142,7 @@ function onGenerationAfterCommands(type, _options, dryRun) {
 }
 
 globalThis.meowLargeSummaryGenerationInterceptor = (_chat, _contextSize, abort, type) => {
+    refreshMemoryInjection();
     if (!settings?.enabled) {
         if (disabledCleanupPending) {
             abort(true);
@@ -3257,7 +3260,7 @@ async function checkAfterReply(pending) {
 function tokenComparisonConfiguration(context) {
     try {
         return textDigest(JSON.stringify([context.mainApi, context.chatCompletionSettings, context.textCompletionSettings,
-            context.powerUserSettings, context.extensionPrompts, context.name1, context.name2, settings.worldBookName]));
+            context.powerUserSettings, context.extensionPrompts, context.name1, context.name2, STORE_NAME]));
     } catch { return null; }
 }
 
@@ -3318,7 +3321,7 @@ function onGenerationEnded() {
 async function readCurrentMemory(context, archiveInfo, book, { reviewSource = false } = {}) {
     const { archive } = archiveInfo;
     if (book && stageContinuation(archiveInfo, book)) {
-        book = await saveVerifiedBook(context, settings.worldBookName, book, saved =>
+        book = await saveVerifiedBook(context, book, saved =>
             listOwnedEntries(saved).some(entry => entryMetadata(entry)?.archiveId === archive.archiveId));
         if (!isSameArchive(getContext(), archiveInfo, context.characterId)) return null;
         const pending = archive.pendingContinuation;
@@ -3329,16 +3332,22 @@ async function readCurrentMemory(context, archiveInfo, book, { reviewSource = fa
     const entry = listOwnedEntries(book).find(item => entryMetadata(item)?.archiveId === archive.archiveId
         && entryMetadata(item)?.cardKey === archiveInfo.cardKey) ?? null;
     let changed = false;
-    const movedFrom = archive.bookMovedFrom;
-    if (movedFrom) { delete archive.bookMovedFrom; changed = true; }
+    if (archive.bookMovedFrom) { delete archive.bookMovedFrom; changed = true; }
     const found = Boolean(entry?.content?.trim());
-    if (book && (found || !movedFrom || !(archive.round > 0))) changed = reconcileArchiveMetadata(archive, entry, { reviewSource }) || changed;
-    else if (archive.round > 0 && markMemoryLost(context, archive)) {
-        if (movedFrom && movedFrom !== settings.worldBookName) archive.memoryLost.book = movedFrom;
-        changed = true;
+    // The one-time move has not finished: absence proves nothing yet.
+    if (!found && !settings.legacyMigration) {
+        if (changed) await context.saveMetadata?.();
+        return null;
     }
-    // The book came back (re-imported, or restored by hand): its entry wins.
-    if (archive.memoryLost && entry?.content?.trim()) { delete archive.memoryLost; changed = true; }
+    const backedUp = archive.memoryBackup?.archiveId === archive.archiveId && Boolean(archive.memoryBackup.content?.trim());
+    const removedOnPurpose = Boolean(book?.deleted?.[archive.archiveId]);
+    if (found || !(archive.round > 0) || (book && (removedOnPurpose || !backedUp))) {
+        changed = reconcileArchiveMetadata(archive, entry, { reviewSource }) || changed;
+        // Removed from the records page while this chat was closed: its own copy goes too.
+        if (!found && archive.memoryBackup) { delete archive.memoryBackup; changed = true; }
+    } else if (markMemoryLost(context, archive)) changed = true;
+    // The record came back (store restored by hand): its entry wins.
+    if (archive.memoryLost && found) { delete archive.memoryLost; changed = true; }
     if (backupMemory(archive, entry) || changed) await context.saveMetadata?.();
     return entry;
 }
@@ -3347,12 +3356,12 @@ async function syncCurrentArchive({ reviewSource = false } = {}) {
     getSettings();
     if (!settings.enabled) return;
     currentSummaryEntry = null;
+    memoryResolvedArchive = null;
     const revision = enabledRevision;
     const stillEnabled = () => settings.enabled && revision === enabledRevision;
     installVisibilityCommandHooks();
     const context = getContext();
-    // The refresh button asks for a fresh world list; plain chat switches trust the live one.
-    if (reviewSource) await context.updateWorldInfoList();
+    await ensureLegacyMigration();
     if (!stillEnabled()) return;
     let archiveInfo = await ensureArchive(context);
     if (!stillEnabled()) return;
@@ -3362,14 +3371,14 @@ async function syncCurrentArchive({ reviewSource = false } = {}) {
         await context.saveMetadata?.();
         saveSettings();
     }
-    let existing = await prepareWorldBook(context, settings.worldBookName, { create: false });
+    let existing = await prepareStore(context, { create: false });
     if (!stillEnabled()) return;
     if (archiveInfo) {
         const initializingBranch = Boolean(archiveInfo.archive.branch?.pending);
         // No book means the parent had no memory to inherit; the branch still has to settle,
         // or memoryBlockReason() would hold every send.
         await initializeBranchArchive(context, archiveInfo, existing ?? { entries: {} });
-        if (initializingBranch && existing) existing = await readWorldBookData(context, settings.worldBookName);
+        if (initializingBranch && existing) existing = await readStoreData(context);
     }
     if (!stillEnabled()) return;
     const matchingEntry = existing && archiveInfo && listOwnedEntries(existing)
@@ -3380,15 +3389,19 @@ async function syncCurrentArchive({ reviewSource = false } = {}) {
         delete archiveInfo.archive.archiveId;
         archiveInfo = await ensureArchive(context);
     }
-    if (!existing && archiveInfo?.archive.pendingContinuation?.bookName === settings.worldBookName) existing = await ensureWorldBook(context);
+    if (!existing && archiveInfo?.archive.pendingContinuation) existing = await ensureStore(context);
     if (!stillEnabled()) return;
     if (archiveInfo && isSameArchive(getContext(), archiveInfo, context.characterId)) {
         const entry = await readCurrentMemory(context, archiveInfo, existing, { reviewSource });
-        if (isSameArchive(getContext(), archiveInfo, context.characterId)) currentSummaryEntry = entry;
+        if (isSameArchive(getContext(), archiveInfo, context.characterId)) {
+            currentSummaryEntry = entry;
+            memoryResolvedArchive = archiveInfo.archive.archiveId;
+        }
     }
+    refreshMemoryInjection(context);
     if (!stillEnabled()) return;
     syncActionState();
-    void updateWorldBookStatus({ refresh: false });
+    updateWorldBookStatus();
     if (currentTab === 'directory') void renderDirectory();
 }
 
@@ -3448,7 +3461,7 @@ function summaryRows(data) {
 
 function showSummary(entry, { refresh = false } = {}) {
     const meta = entryMetadata(entry);
-    selectedSummary = { archiveId: meta.archiveId, uid: entry.uid, bookName: settings.worldBookName };
+    selectedSummary = { archiveId: meta.archiveId, uid: entry.uid, bookName: STORE_NAME };
     if (!refresh) summaryReturnFocus = document.activeElement?.matches?.('.als-archive-row') ? document.activeElement : null;
     ui.querySelector('.als-preview-title').textContent = `${meta.characterName} / ${meta.chatName}`;
     const select = ui.querySelector('.als-history-select');
@@ -3459,7 +3472,7 @@ function showSummary(entry, { refresh = false } = {}) {
     for (let index = records.length - 1; index >= 0; index--) {
         const record = records[index];
         const styleLabel = PROMPT_STYLE_LABELS[record.promptStyle];
-        const kind = record.operation === 'manual-edit' ? '世界书手改' : record.operation === 'carry' ? '接续记忆' : record.operation === 'compact' ? '仅合并' : record.operation === 'compress' ? '压缩' : MODE_LABELS[record.mode] ?? '多次大总结';
+        const kind = record.operation === 'manual-edit' ? '手动修改' : record.operation === 'carry' ? '接续记忆' : record.operation === 'compact' ? '仅合并' : record.operation === 'compress' ? '压缩' : MODE_LABELS[record.mode] ?? '多次大总结';
         const option = createElement('option', '', `第 ${record.round} 次 · ${kind}${styleLabel ? ` · ${styleLabel}` : ''}${record.undone ? ' · 已撤销' : ''}`);
         option.value = String(index);
         select.append(option);
@@ -3474,6 +3487,7 @@ function showSummary(entry, { refresh = false } = {}) {
     }
     ui.querySelector('.als-delete-round').disabled = !settings.enabled || select.value === 'all' || Boolean(sendLockDepth);
     updateRecordImportActions(entry);
+    if (memoryEdit && (memoryEdit.uid !== entry.uid || memoryEdit.archiveId !== meta.archiveId)) closeMemoryEditor();
     ui.querySelector('.als-preview-box').hidden = false;
     const list = ui.querySelector('.als-directory-list');
     if (list) list.hidden = true;
@@ -3489,6 +3503,9 @@ function updateRecordImportActions(entry) {
     const fullSummary = meta && ui.querySelector('.als-history-select')?.value === 'all'
         && meta.cardKey === getCharacterAndChat(context)?.cardKey && entry.content?.trim();
     setUiHidden('.als-record-recovery', !fullSummary || !meta.lastOperation || hasWorldBookEdit(entry) || meta.archiveId !== context.chatMetadata?.[MODULE_NAME]?.archiveId);
+    const editable = Boolean(fullSummary) && meta.archiveId === context.chatMetadata?.[MODULE_NAME]?.archiveId;
+    const editButton = ui.querySelector('.als-edit-memory');
+    if (editButton) { editButton.hidden = !editable || Boolean(memoryEdit); editButton.disabled = !settings.enabled || Boolean(sendLockDepth); }
     for (const [selector, visible] of [
         ['.als-carry-record', fullSummary],
         ['.als-import-record', fullSummary && canImportInto(context) && meta.archiveId !== context.chatMetadata[MODULE_NAME].archiveId],
@@ -3509,7 +3526,121 @@ function updateSummaryDisplay(view) {
     renderSummaryReader(reading, source.value, window.SillyTavern?.libs);
 }
 
+// ── 2.0 editing the memory in the panel ────────────────────────────────────
+let memoryEdit = null;
+
+function openMemoryEditor(entry) {
+    const meta = entryMetadata(entry);
+    const archive = getContext()?.chatMetadata?.[MODULE_NAME];
+    if (!meta || meta.archiveId !== archive?.archiveId || !settings.enabled) return;
+    memoryEdit = { uid: entry.uid, archiveId: meta.archiveId, content: String(entry.content ?? '') };
+    const text = ui.querySelector('.als-memory-edit-text');
+    text.value = memoryEdit.content;
+    setUiHidden('.als-memory-editor', false);
+    setUiHidden('.als-edit-memory', true);
+    ui.querySelector('.als-preview-box')?.classList.add('als-editing');
+    syncMemoryEditCount();
+    text.focus?.();
+}
+
+function closeMemoryEditor() {
+    memoryEdit = null;
+    setUiHidden('.als-memory-editor', true);
+    ui?.querySelector('.als-preview-box')?.classList.remove('als-editing');
+    const entry = selectedSummary && directoryData?.entries?.[selectedSummary.uid];
+    if (entry) updateRecordImportActions(entry);
+}
+
+function syncMemoryEditCount() {
+    const text = ui?.querySelector('.als-memory-edit-text')?.value ?? '';
+    const changed = memoryEdit && text.trim() !== memoryEdit.content.trim();
+    setUiText('.als-memory-edit-count', `${text.trim().length.toLocaleString()} 字${changed ? ' · 有未保存的修改' : ''}`);
+}
+
+async function saveMemoryEdit() {
+    if (!memoryEdit || !settings.enabled || sendLockDepth || runInProgress || archiveEditInProgress) return false;
+    const text = String(ui.querySelector('.als-memory-edit-text').value ?? '').trim();
+    if (!text) {
+        notify('warning', '总结不能改成空白。不想要这份总结的话，请用「删除整档总结」。');
+        return false;
+    }
+    if (text === memoryEdit.content.trim()) { closeMemoryEditor(); return true; }
+    const editing = memoryEdit;
+    const saved = await editCurrentMemory(text, editing);
+    if (!saved) return false;
+    if (memoryEdit === editing) closeMemoryEditor();
+    directoryData = null;
+    await renderDirectory();
+    const fresh = directoryData?.entries?.[saved.uid];
+    if (fresh) showSummary(fresh);
+    return true;
+}
+
+// Saves text as the chat's current memory: one 'manual-edit' record, a
+// journal for undo, the copy in the chat file, then the live injection.
+async function editCurrentMemory(text, base) {
+    const context = getContext();
+    archiveEditInProgress = true;
+    lockSending();
+    try {
+        const archiveInfo = await ensureArchive(context);
+        if (!archiveInfo || archiveInfo.archive.archiveId !== base.archiveId) throw new Error('聊天已切换，请回到原聊天再保存。');
+        if (archiveInfo.archive.pendingSummarySave || summaryJob(base.archiveId)) throw new Error('这个聊天有未确认或未完成的总结，请先处理完再修改。');
+        const data = await prepareStore(context, { create: false });
+        const entry = listOwnedEntries(data).find(item => entryMetadata(item)?.archiveId === base.archiveId
+            && entryMetadata(item)?.cardKey === archiveInfo.cardKey);
+        if (!entry) throw new Error('存档里找不到这个聊天的总结，请刷新后再试。');
+        if (String(entry.content ?? '') !== base.content) throw new Error('你编辑的期间总结已经变了（可能刚完成了一次总结）。请复制好你的修改，刷新后再改。');
+        const meta = entryMetadata(entry);
+        const records = archiveRecords(entry);
+        const round = Math.max(meta.round ?? 0, ...records.map(record => record.round ?? 0)) + 1;
+        const now = new Date().toISOString();
+        const id = `${randomId()}-${++operationSequence}`;
+        const lastRecord = activeRecords(records).at(-1);
+        const record = { round, mode: 'merged', operation: 'manual-edit', content: text, createdAt: now,
+            coveredFrom: records[0]?.coveredFrom ?? meta.coveredFrom ?? 0, coveredTo: meta.coveredTo ?? -1,
+            sourceEnd: meta.sourceEnd ?? lastRecord?.sourceEnd ?? -1, sourceDigest: meta.sourceDigest ?? lastRecord?.sourceDigest ?? null, id };
+        const journal = { id, operation: 'manual-edit', phase: 'complete', sourceEnd: record.sourceEnd, sourceDigest: record.sourceDigest,
+            hideEnd: -1, manualEpoch: archiveInfo.archive.visibilityEpoch ?? '', changes: [],
+            previous: { content: entry.content ?? '', round: meta.round ?? 0, coveredTo: meta.coveredTo ?? -1,
+                sourceEnd: meta.sourceEnd ?? null, sourceDigest: meta.sourceDigest ?? null, mode: meta.mode ?? 'incremental',
+                branchNeedsRebuild: archiveInfo.archive.branch?.needsRebuild ?? false },
+            resultDigest: textDigest(text) };
+        entry.content = text;
+        entry.extensions[ENTRY_MARKER] = { ...meta, storageVersion: 3, round, mode: 'merged', updatedAt: now,
+            sourceEnd: record.sourceEnd, sourceDigest: record.sourceDigest, lastOperation: journal, records: [...records, record] };
+        const persisted = await saveVerifiedBook(context, data, saved => saved.entries?.[entry.uid]?.content === text
+            && entryMetadata(saved.entries[entry.uid])?.lastOperation?.id === id);
+        const savedEntry = persisted.entries[entry.uid];
+        if (!isSameArchive(getContext(), archiveInfo, context.characterId)) {
+            notify('info', '修改已保存；聊天已切换，回到原聊天后会自动使用新版本。');
+            return savedEntry;
+        }
+        archiveInfo.archive.round = round;
+        archiveInfo.archive.sourceEnd = record.sourceEnd;
+        archiveInfo.archive.sourceDigest = record.sourceDigest;
+        delete archiveInfo.archive.undoAtLength;
+        backupMemory(archiveInfo.archive, savedEntry);
+        await context.saveMetadata?.();
+        currentSummaryEntry = savedEntry;
+        memoryResolvedArchive = archiveInfo.archive.archiveId;
+        refreshMemoryInjection(context);
+        setStatus('总结已修改，下次发送就会使用新版本。');
+        notify('success', '总结已修改，下次发送就会使用新版本。');
+        return savedEntry;
+    } catch (error) {
+        setStatus(`修改总结失败：${error.message}`);
+        notify('warning', `修改总结失败：${error.message}`);
+        return null;
+    } finally {
+        archiveEditInProgress = false;
+        unlockSending();
+        syncActionState();
+    }
+}
+
 function closeSummaryPreview({ focus = true } = {}) {
+    if (memoryEdit) closeMemoryEditor();
     const uid = selectedSummary?.uid;
     const box = ui?.querySelector('.als-preview-box');
     if (box) box.hidden = true;
@@ -3525,14 +3656,14 @@ function closeSummaryPreview({ focus = true } = {}) {
 }
 
 async function deleteSummarySelection({ roundOnly = false, selection = selectedSummary } = {}) {
-    if (!settings.enabled || sendLockDepth || !selection || selection.bookName !== settings.worldBookName) return;
+    if (!settings.enabled || sendLockDepth || !selection || selection.bookName !== STORE_NAME) return;
     const selectedRound = ui.querySelector('.als-history-select').value;
     const shownRecord = roundOnly && archiveRecords(directoryData?.entries?.[selection.uid] ?? {})[Number(selectedRound)];
     archiveEditInProgress = true;
     lockSending();
     try {
         const context = getContext();
-        let data = await prepareWorldBook(context, selection.bookName, { create: false });
+        let data = await prepareStore(context, { create: false });
         if (!settings.enabled) return;
         let entry = data?.entries?.[selection.uid];
         if (!entry || entryMetadata(entry)?.archiveId !== selection.archiveId) return;
@@ -3555,8 +3686,8 @@ async function deleteSummarySelection({ roundOnly = false, selection = selectedS
         };
         const visibilityRevision = manualVisibilityRevision;
         const checkRestore = () => {
-            if (!stillCurrent() || !settings.enabled || settings.worldBookName !== selection.bookName || manualVisibilityRevision !== visibilityRevision) {
-                throw new Error('聊天、世界书或楼层状态已变化，请重新确认。');
+            if (!stillCurrent() || !settings.enabled || STORE_NAME !== selection.bookName || manualVisibilityRevision !== visibilityRevision) {
+                throw new Error('聊天、存档或楼层状态已变化，请重新确认。');
             }
         };
         const restore = currentArchive && !remainingContent.trim() ? knownSummaryHides(context.chat, archive, meta.lastOperation) : [];
@@ -3570,9 +3701,9 @@ async function deleteSummarySelection({ roundOnly = false, selection = selectedS
             await context.saveMetadata?.();
             checkRestore();
         }
-        data = await prepareWorldBook(context, selection.bookName, { create: false, readOnly: true });
+        data = await prepareStore(context, { create: false, readOnly: true });
         entry = data?.entries?.[selection.uid];
-        if (!settings.enabled || selection.bookName !== settings.worldBookName || entryRevision(entry, ENTRY_MARKER) !== revision) {
+        if (!settings.enabled || selection.bookName !== STORE_NAME || entryRevision(entry, ENTRY_MARKER) !== revision) {
             throw new Error('总结条目或设置已变化，请刷新后重新删除。');
         }
         if (restore.length) checkRestore();
@@ -3590,13 +3721,14 @@ async function deleteSummarySelection({ roundOnly = false, selection = selectedS
             for (const owned of listOwnedEntries(data)) {
                 if (entryMetadata(owned)?.archiveId === selection.archiveId) delete data.entries[owned.uid];
             }
+            data.deleted = { ...data.deleted, [selection.archiveId]: new Date().toISOString() };
         }
-        await context.saveWorldInfo(selection.bookName, data, true);
-        const persisted = await prepareWorldBook(context, selection.bookName, { create: false });
+        await writeStoreData(context, data);
+        const persisted = await prepareStore(context, { create: false });
         const saved = persisted?.entries?.[selection.uid];
         if (remaining.length ? saved?.content !== entry.content || entryMetadata(saved)?.records?.length !== remaining.length
             : listOwnedEntries(persisted).some(item => entryMetadata(item)?.archiveId === selection.archiveId)) {
-            throw new Error('总结删除后未能从世界书读回确认。');
+            throw new Error('总结删除后未能从存档读回确认。');
         }
         const live = getContext();
         let restoreError = '';
@@ -3613,8 +3745,7 @@ async function deleteSummarySelection({ roundOnly = false, selection = selectedS
         if (stillCurrent()) {
             await live.saveMetadata?.();
         }
-        live?.reloadWorldInfoEditor?.(selection.bookName);
-        if (selection.bookName !== settings.worldBookName) return;
+        if (selection.bookName !== STORE_NAME) return;
         closeSummaryPreview({ focus: false });
         await syncCurrentArchive();
         await renderDirectory();
@@ -3637,14 +3768,14 @@ async function deleteSummarySelection({ roundOnly = false, selection = selectedS
 async function renderDirectory({ reload = true } = {}) {
     if (!ui || !settings) return;
     const request = ++directoryRequest;
-    const bookName = settings.worldBookName;
+    const bookName = STORE_NAME;
     const tree = ui.querySelector('.als-tree');
     if (reload || !directoryData || directoryBookName !== bookName) {
         tree.setAttribute('aria-busy', 'true');
         if (!directoryData) tree.replaceChildren(createElement('p', 'als-empty', '正在读取记忆存档…'));
         try {
-            const data = await prepareWorldBook(getContext(), bookName, { create: false, readOnly: true });
-            if (request !== directoryRequest || bookName !== settings.worldBookName) return;
+            const data = await prepareStore(getContext(), { create: false, readOnly: true });
+            if (request !== directoryRequest || bookName !== STORE_NAME) return;
             directoryData = data ?? { entries: {} };
             directoryBookName = bookName;
         } catch (error) {
@@ -3923,11 +4054,20 @@ function syncSettingsState() {
     const atDepth = settingsDraft.instructionPosition === 'depth';
     ui.querySelector('.als-instruction-depth-field').hidden = !atDepth;
     ui.querySelector('.als-instruction-role-field').hidden = settingsDraft.instructionPosition === 'tail';
+    setUiHidden('.als-memory-depth-fields', settingsDraft.memoryPosition !== 'depth');
+    setUiText('.als-memory-position-help', memoryPositionHelp(settingsDraft.memoryPosition));
     setUiHidden('.als-input-cap-tokens-field', settingsDraft.inputCap !== 'custom');
     const secondary = ui.querySelector('.als-secondary-settings');
     if (secondary) secondary.hidden = settingsDraft.apiMode !== 'secondary';
     syncExternalRouteUi();
     syncOperationalControls();
+}
+
+function memoryPositionHelp(position) {
+    if (position === 'depth') return '按深度插进聊天记录：0 是最新一条之后，数字越大越靠前。上下文超长时，太靠前的位置可能和最老的楼层一起被裁掉。';
+    if (position === 'top') return '固定放在聊天记录的最前面（被隐藏的旧楼层原本的位置）。预设里的 {{meowSummary}} 不会再输出。';
+    const used = presetUsesMemoryMacro();
+    return `预设里写了 {{meowSummary}} 就放在那里（放在聊天记录之前的独立条目里，上下文超长也不会被裁掉）；没写就放在聊天记录最前面。${used ? '当前预设已写了这个宏。' : '当前预设没有写这个宏。'}`;
 }
 
 function syncExternalRouteUi() {
@@ -4068,7 +4208,7 @@ function syncActionState() {
     const compressReason = !settings.enabled ? '请先启用插件。'
         : !current ? '请先打开单人聊天。'
         : sendLockDepth ? '当前正在处理总结，请稍候。'
-        : archive?.pendingSummarySave ? '请先刷新世界书，确认上次写入结果。'
+        : archive?.pendingSummarySave ? '请先刷新存档，确认上次写入结果。'
         : job ? '请先继续或放弃未完成的总结。'
         : needsRebuild ? '请先处理原文变化，再压缩记忆。'
         : !hasMemory ? '当前聊天还没有已保存的总结。' : '';
@@ -4119,7 +4259,7 @@ function syncActionState() {
     if (sourceWarning) {
         sourceWarning.hidden = !archive?.sourceChanged && !retained;
         sourceWarning.textContent = retained ? '已选择保留现有总结，它可能包含已删除或修改的剧情；再次修改已确认的原文时会重新提醒。'
-            : '原文已改变：可以更新记忆，或保留现有总结继续使用。没有有效旧总结时不会全量重跑历史，可到世界书中手动处理。';
+            : '原文已改变：可以更新记忆，或保留现有总结继续使用。没有有效旧总结时不会全量重跑历史，可到「记忆记录」里手动处理。';
     }
     const retain = ui.querySelector('.als-retain-memory');
     if (retain) retain.hidden = !archive?.sourceChanged || !entry?.content?.trim();
@@ -4182,13 +4322,13 @@ function syncActionState() {
         : externalUnavailable ? '外部线路未就绪：需要蓝图预设的副 API 中心。'
         : lost ? `${lostCause(archive)}，这个聊天的总结丢失了，旧楼层仍隐藏着。选择前暂停发送。${canRestoreBackup
             ? '聊天存档里有总结备份，可以原样恢复，不调用模型。' : '这份总结没有备份（1.8.0 之前保存的），可以恢复隐藏的原文，之后的总结会重新整理。'}`
-        : archive?.pendingContinuation ? `接续记忆尚未写入，请检查世界书“${archive.pendingContinuation.bookName}”并刷新。`
-        : archive?.pendingSummarySave ? '上次写入结果尚未确认，请先刷新世界书状态。'
+        : archive?.pendingContinuation ? '接续记忆尚未写入，请刷新存档状态。'
+        : archive?.pendingSummarySave ? '上次写入结果尚未确认，请先刷新存档状态。'
         : journal?.combinedRestorePending && !journal.messagesRestored ? '总结已撤销，原文尚未全部恢复。继续恢复不会再次撤销或重新生成。'
         : job && !job.invalid ? (job.operation === 'compress' ? '本次只处理已保存的总结。' : `本轮范围截至第 ${job.sourceEnd} 层。停止后新增的消息留到下一轮。`)
         : archive?.sourceChanged ? '原文已改变，请选择更新记忆或保留现有总结。确认前暂停自动总结，仍可继续聊天。'
         : archive?.coverageBlocked ? '上次未能核实总结用到的聊天原文。检查聊天历史、上下文长度和会改写请求的扩展后，可手动重试。' + (entry ? '点「查看完整记忆」可核对手改正文。' : '')
-        : archive?.branch?.needsRebuild ? '部分旧总结无法确认属于当前分支。可从有效旧总结更新记忆，或到世界书中手动处理。'
+        : archive?.branch?.needsRebuild ? '部分旧总结无法确认属于当前分支。可从有效旧总结更新记忆，或到「记忆记录」里手动修改。'
         : journal?.phase === 'saved' ? '总结已保存，隐藏未完成。请在“恢复与撤销”中只重试隐藏，无需再次总结。'
         : !settings.prompt?.trim() ? '请在设置的「自定义提示词」填写总结指令。'
         : canRestoreHidden ? `当前没有已保存的总结，仍有 ${scope.hiddenCount} 条原文处于隐藏状态。${needsOriginals ? '请先恢复原文再总结。' : '可先恢复，再让总结读取这些楼层。'}`
@@ -4218,6 +4358,7 @@ function syncActionState() {
     setUiHidden('.als-scope', !scope.range || Boolean(suggested && !archive?.coverageBlocked));
     setUiHidden('.als-memory-result', !reading);
     setUiHidden('.als-view-current', !hasMemory || (reading && !busy));
+    setUiHidden('.als-edit-current', !hasMemory || !entry || busy);
     setUiHidden('.als-empty-memory', !current || hasMemory || Boolean(job));
     setUiText('.als-scope-title', scope.hiddenCount || entry ? '整理当前可见剧情' : `本次总结全部 ${total} 条消息`);
     setUiText('.als-scope-description', `保存后隐藏较早的 ${scope.pendingCount} 条，保留 ${scope.keptCount} 条可见原文。${scope.hideEnd >= 0 ? `隐藏范围截至第 ${scope.hideEnd} 层。` : ''}`);
@@ -4256,7 +4397,7 @@ function syncActionState() {
 function populateSettingsDraft() {
     const controls = {
         enabled: '.als-enabled', autoEnabled: '.als-auto-enabled', streamSummary: '.als-stream-summary', threshold: '.als-threshold', keepRecent: '.als-keep',
-        worldBookName: '.als-book', depth: '.als-depth', mode: '.als-settings-mode', promptStyle: '.als-settings-style',
+        memoryPosition: '.als-memory-position', depth: '.als-depth', memoryRole: '.als-memory-role', mode: '.als-settings-mode', promptStyle: '.als-settings-style',
         instructionPosition: '.als-instruction-position', instructionDepth: '.als-instruction-depth',
         instructionRole: '.als-instruction-role',
         apiMode: '.als-api-mode', secondaryUrl: '.als-secondary-url',
@@ -4276,11 +4417,6 @@ function populateSettingsDraft() {
 
 async function saveSettingsDraft() {
     if (sendLockDepth) return;
-    const name = String(settingsDraft.worldBookName).trim();
-    if (!name || /[\\/:*?"<>|\x00-\x1f]/.test(name) || /[. ]$/.test(name)) {
-        notify('warning', '请填写有效的世界书名称。');
-        return;
-    }
     if (settingsDraft.apiMode === 'secondary') {
         try {
             const config = getSecondaryConfig(settingsDraft);
@@ -4296,23 +4432,8 @@ async function saveSettingsDraft() {
     lockSending();
     const previousSettings = Object.fromEntries(SETTING_FIELDS.map(key => [key, structuredClone(settings[key])]));
     const saveEnabledRevision = enabledRevision;
-    let oldBookDeactivated = false;
     try {
         const context = getContext();
-        if (settings.enabled && settingsDraft.enabled && name !== settings.worldBookName) {
-            const previous = await prepareWorldBook(context, settings.worldBookName, { create: false });
-            if (!settings.enabled || enabledRevision !== saveEnabledRevision) return;
-            const owned = listOwnedEntries(previous);
-            if (owned.some(entry => !entry.disable)) {
-                for (const entry of owned) { entry.disable = true; entry.constant = false; }
-                oldBookDeactivated = true;
-                await context.saveWorldInfo(settings.worldBookName, previous, true);
-                const verified = await prepareWorldBook(context, settings.worldBookName, { create: false });
-                if (owned.some(entry => !verified?.entries?.[entry.uid]?.disable)) throw new Error('旧世界书条目未成功关闭，设置尚未保存。');
-                context.reloadWorldInfoEditor?.(settings.worldBookName);
-            }
-        }
-        settingsDraft.worldBookName = name;
         const enabledChanged = settings.enabled !== settingsDraft.enabled;
         Object.assign(settings, settingsDraft);
         if (previousSettings.autoEnabled && !settings.autoEnabled) cancelPendingAutoSummary();
@@ -4324,7 +4445,7 @@ async function saveSettingsDraft() {
             enabledRevision += 1;
             if (!settings.enabled) {
                 stopPluginWork();
-                void scheduleDisabledCleanup({ bookName: previousSettings.worldBookName });
+                void scheduleDisabledCleanup();
             }
         }
         settings.prompt = promptTemplates(settings)[settings.mode];
@@ -4341,24 +4462,13 @@ async function saveSettingsDraft() {
         settings.prompt = promptTemplates(settings)[settings.mode];
         syncSettingsState();
         notify('error', error.message);
-        if (oldBookDeactivated && settings.enabled && enabledRevision === saveEnabledRevision) {
-            try {
-                const archiveInfo = await ensureArchive(getContext());
-                await prepareArchiveEntries(archiveInfo?.archive.archiveId ?? null, { reconcileCursor: true });
-            } catch (restoreError) {
-                notify('error', `设置未保存，旧总结激活状态尚未恢复：${restoreError.message}。请连接恢复后重新打开当前聊天。`);
-            }
-        }
         return;
     } finally {
         archiveEditInProgress = false;
         unlockSending();
     }
+    refreshMemoryInjection();
     if (settings.enabled) void scheduleChatSync();
-    else if (name !== previousSettings.worldBookName) {
-        void scheduleDisabledCleanup({ bookName: previousSettings.worldBookName });
-        void scheduleDisabledCleanup();
-    }
 }
 
 async function getInstalledExtension() {
@@ -4529,8 +4639,9 @@ async function renderSettings() {
     }
     bindInput('.als-threshold', 'threshold', value => Math.max(1, Math.floor(Number(value) || DEFAULT_SETTINGS.threshold)));
     bindInput('.als-keep', 'keepRecent', value => Math.max(1, Math.floor(Number(value) || DEFAULT_SETTINGS.keepRecent)));
-    bindInput('.als-book', 'worldBookName', value => String(value).trim());
-    bindInput('.als-depth', 'depth', value => Math.max(0, Math.floor(Number(value) || 0)));
+    bindInput('.als-memory-position', 'memoryPosition', String);
+    bindInput('.als-depth', 'depth', value => Math.min(MEMORY_TOP_DEPTH, Math.max(0, Math.floor(Number(value) || 0))));
+    bindInput('.als-memory-role', 'memoryRole', Number);
     const modeSelect = ui.querySelector('.als-settings-mode');
     const compressionDialog = ui.querySelector('.als-compress-dialog');
     const compressionInput = ui.querySelector('.als-compress-once-target');
@@ -4615,8 +4726,6 @@ async function renderSettings() {
         ui.querySelector('.als-model-status').textContent = '填好 URL 和 Key 后，喵喵会帮你拉取模型。';
         settingsDraft = Object.fromEntries(SETTING_FIELDS.map(key => [key, structuredClone(DEFAULT_SETTINGS[key])]));
         settingsDraft.enabled = settings.enabled;
-        // The book name is where the memories live, not a preference: resetting must not move them.
-        settingsDraft.worldBookName = settings.worldBookName;
         populateSettingsDraft();
     });
     ui.querySelector('.als-update-check').addEventListener('click', () => void checkForUpdate());
@@ -4780,7 +4889,7 @@ async function renderSettings() {
     });
     for (const [selector, intoCurrent] of [['.als-carry-record', false], ['.als-import-record', true]]) {
         ui.querySelector(selector).addEventListener('click', () => {
-            if (selectedSummary?.bookName === settings.worldBookName && ui.querySelector('.als-history-select').value === 'all') {
+            if (selectedSummary?.bookName === STORE_NAME && ui.querySelector('.als-history-select').value === 'all') {
                 void carrySummary(directoryData?.entries?.[selectedSummary.uid], { intoCurrent }).catch(error => notify('error', error.message));
             }
         });
@@ -4818,7 +4927,41 @@ async function renderSettings() {
         updateRecordImportActions(entry);
         updateSummaryDisplay();
     });
-    ui.querySelector('.als-preview-close').addEventListener('click', () => closeSummaryPreview());
+    ui.querySelector('.als-preview-close').addEventListener('click', () => {
+        if (memoryEdit && ui.querySelector('.als-memory-edit-text').value.trim() !== memoryEdit.content.trim()
+            && !window.confirm('修改还没有保存，确定放弃吗？')) return;
+        closeSummaryPreview();
+    });
+    ui.querySelector('.als-edit-memory').addEventListener('click', () => {
+        const entry = selectedSummary && directoryData?.entries?.[selectedSummary.uid];
+        if (entry) openMemoryEditor(entry);
+    });
+    ui.querySelector('.als-edit-current').addEventListener('click', async () => {
+        const id = getContext()?.chatMetadata?.[MODULE_NAME]?.archiveId;
+        await showTab('directory');
+        if (!id || currentTab !== 'directory' || getContext()?.chatMetadata?.[MODULE_NAME]?.archiveId !== id) return;
+        const entry = listOwnedEntries(directoryData).find(item => entryMetadata(item)?.archiveId === id);
+        if (!entry) return;
+        showSummary(entry);
+        openMemoryEditor(entry);
+    });
+    ui.querySelector('.als-memory-edit-text').addEventListener('input', syncMemoryEditCount);
+    ui.querySelector('.als-memory-edit-cancel').addEventListener('click', () => {
+        if (memoryEdit && ui.querySelector('.als-memory-edit-text').value.trim() !== memoryEdit.content.trim()
+            && !window.confirm('修改还没有保存，确定放弃吗？')) return;
+        closeMemoryEditor();
+    });
+    ui.querySelector('.als-memory-edit-save').addEventListener('click', () => void saveMemoryEdit());
+    ui.querySelector('.als-memory-edit-load').addEventListener('click', () => ui.querySelector('.als-memory-edit-file').click());
+    ui.querySelector('.als-memory-edit-file').addEventListener('change', async event => {
+        const file = event.target.files?.[0];
+        event.target.value = '';
+        if (!file) return;
+        if (file.size > 2 * 1024 * 1024) { notify('warning', '文件太大了（超过 2 MB），请确认选的是总结正文。'); return; }
+        ui.querySelector('.als-memory-edit-text').value = await file.text();
+        syncMemoryEditCount();
+    });
+    ui.querySelector('.als-legacy-book-release')?.addEventListener('click', releaseLegacyBook);
     for (const button of ui.querySelectorAll('.als-reader-mode')) button.addEventListener('click', () => updateSummaryDisplay(button.dataset.view));
     ui.querySelector('.als-copy-summary').addEventListener('click', async () => {
         try {
@@ -4840,7 +4983,7 @@ async function renderSettings() {
         syncActionState();
     }).catch(() => {});
     // ST has just loaded the world list itself; the refresh button re-reads it.
-    void updateWorldBookStatus({ refresh: false });
+    updateWorldBookStatus();
     if (settings.enabled) void checkForUpdate({ silent: true });
     else setStatus('插件已关闭，不再检查上下文或切换总结条目喵。');
 }
@@ -4858,13 +5001,15 @@ function initialize() {
     document.addEventListener('keydown', blockSendInput, true);
     document.addEventListener('submit', blockSendInput, true);
     context.eventSource.on(context.eventTypes.GENERATION_STARTED, refreshFinalHooks);
+    // Dry runs (token counts, the save check) skip interceptors but not this event.
+    context.eventSource.on(context.eventTypes.GENERATION_STARTED, () => refreshMemoryInjection());
+    if (context.eventTypes.CHAT_COMPLETION_PROMPT_READY) context.eventSource.on(context.eventTypes.CHAT_COMPLETION_PROMPT_READY, onMemoryPromptReady);
+    registerMemoryMacro(context);
     context.eventSource.on(context.eventTypes.GENERATION_AFTER_COMMANDS, onGenerationAfterCommands);
     context.eventSource.on(context.eventTypes.GENERATE_AFTER_DATA, onFinalPromptData);
     context.eventSource.on(context.eventTypes.CHAT_COMPLETION_SETTINGS_READY, onMainApiRequest);
     context.eventSource.on('prompt_template_prepare', onTemplatePreviewContext);
     context.eventSource.on(context.eventTypes.MESSAGE_RECEIVED, onMessageReceived);
-    if (context.eventTypes.WORLDINFO_UPDATED) context.eventSource.on(context.eventTypes.WORLDINFO_UPDATED, onWorldBookUpdated);
-    if (context.eventTypes.WORLDINFO_ENTRIES_LOADED) context.eventSource.on(context.eventTypes.WORLDINFO_ENTRIES_LOADED, lightCurrentMemory);
     // Keep the overview current in manual mode, without assembling a prompt or calling a model.
     for (const name of ['MESSAGE_SENT', 'MESSAGE_UPDATED', 'MESSAGE_SWIPED']) {
         if (context.eventTypes[name]) context.eventSource.on(context.eventTypes[name], onChatContentChanged);
@@ -4878,6 +5023,9 @@ function initialize() {
     context.eventSource.on(context.eventTypes.GENERATION_ENDED, onGenerationEnded);
     context.eventSource.on(context.eventTypes.CHAT_CHANGED, () => {
         currentSummaryEntry = null;
+        memoryResolvedArchive = null;
+        // The new chat's own copy stands in until its sync finishes.
+        refreshMemoryInjection();
         closeSummaryPreview({ focus: false });
         syncActionState();
         if (!settings.enabled) return;
