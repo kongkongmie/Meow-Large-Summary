@@ -20,7 +20,7 @@ import { createSummaryJobStore, generateSummaryJob, summaryConnectionSignature }
 
 const MODULE_NAME = 'auto_large_summary';
 const ENTRY_MARKER = 'auto_large_summary';
-const EXTENSION_VERSION = '2.0.1';
+const EXTENSION_VERSION = '2.0.2';
 const SECONDARY_MAX_TOKENS = 65536;
 const SUMMARY_INJECTION_ID = 'meow_large_summary_instruction';
 // 2.0: the saved memory is injected by the extension itself (no world book).
@@ -545,7 +545,21 @@ function stopPluginWork() {
     // Existing directory data remains readable while processing is disabled.
 }
 
+// 2.0.2: switching off withdraws the memory but leaves the floors it replaced
+// hidden, so the model would see neither. Say so before it happens.
+function confirmDisableKeepsHidden(context = getContext()) {
+    const memory = currentMemoryText(context);
+    const hidden = memory ? (context?.chat ?? []).filter(message => message?.is_system).length : 0;
+    if (!hidden) return true;
+    return window.confirm(`关掉后，这个聊天的大总结不再发给模型，被它隐藏的 ${hidden} 条旧楼层也还藏着，模型会两头都看不到。\n\n只想停掉自动总结、保留记忆的话，关掉「自动总结」就好。\n\n仍然关闭喵喵大总结？`);
+}
+
 function applyEnabledState(value) {
+    if (!value && settings.enabled && !confirmDisableKeepsHidden()) {
+        const box = ui?.querySelector?.('.als-enabled');
+        if (box) box.checked = true;
+        return Promise.resolve(false);
+    }
     settings.enabled = Boolean(value);
     settingsDraft.enabled = settings.enabled;
     enabledRevision += 1;
@@ -1448,6 +1462,11 @@ async function ensureArchive(context = getContext()) {
     // 2.0: archives from the world-book era name their book here; the one-time
     // move put their records in the store, so the name is simply updated.
     if (archive.worldBookName !== STORE_NAME) changed = true;
+    // 2.0.2: note where a world-book-era chat kept its summary before the name
+    // is replaced, so a summary the one-time move missed can still be found.
+    const oldBook = [archive.bookMovedFrom, archive.memoryLost?.book, archive.worldBookName]
+        .find(name => typeof name === 'string' && name.trim() && name !== STORE_NAME);
+    if (oldBook && !archive.legacyBook) archive.legacyBook = oldBook;
     delete archive.bookMovedFrom;
     if (!Number.isInteger(archive.lastSummarizedThrough)) {
         archive.lastSummarizedThrough = -1;
@@ -1627,6 +1646,20 @@ function onMemoryPromptReady(data) {
     }
 }
 
+// 2.0.2: 1.7 and earlier saved the open chat's entry switched on and constant;
+// 1.8 held such leftovers down per scan, 2.0 dropped that hook. While the old
+// book stays mounted, a leftover would reach every chat (and repeat in its own).
+// Every scan, in memory only, drops whatever this extension once wrote there.
+function silenceLegacyEntries(lore) {
+    for (const key of ['globalLore', 'characterLore', 'chatLore', 'personaLore']) {
+        const entries = lore?.[key];
+        if (!Array.isArray(entries)) continue;
+        for (let i = entries.length - 1; i >= 0; i--) {
+            if (isOwnedEntry(entries[i])) entries.splice(i, 1);
+        }
+    }
+}
+
 function finalizeOutgoingText(value) {
     return unescapeMacros(stripMacroMark(value));
 }
@@ -1655,8 +1688,10 @@ function markMemoryLost(context, archive) {
     return true;
 }
 
-function lostCause() {
-    return `${STORE_LABEL}文件不见了`;
+function lostCause(archive) {
+    return archive?.memoryLost?.cause === 'legacy-missing'
+        ? `旧世界书里的总结没能搬过来${archive.legacyBook ? `（原来在「${archive.legacyBook}」）` : ''}`
+        : `${STORE_LABEL}文件不见了`;
 }
 
 // Runs on every send, so it reads only in-memory state.
@@ -2076,9 +2111,9 @@ async function migrateLegacyBook() {
     legacyMigrationPending = true;
     legacyMigrationError = '';
     try {
-        let names = [];
-        try { names = await worldInfoNames(context); }
-        catch { names = []; }
+        // 2.0.2: an unreadable list is a failed move (retried next start), never "nothing to move".
+        const names = await worldInfoNames(context);
+        if (!Array.isArray(names)) throw new Error('酒馆没有返回世界书列表');
         let moved = 0;
         if (names.includes(name)) {
             setStatus('正在把旧世界书里的大总结搬进插件存档…');
@@ -3373,7 +3408,19 @@ async function readCurrentMemory(context, archiveInfo, book, { reviewSource = fa
     }
     const backedUp = archive.memoryBackup?.archiveId === archive.archiveId && Boolean(archive.memoryBackup.content?.trim());
     const removedOnPurpose = Boolean(book?.deleted?.[archive.archiveId]);
-    if (found || !(archive.round > 0) || (book && (removedOnPurpose || !backedUp))) {
+    // 2.0.2: a summarized chat with no copy of its own, missing from the store:
+    // look once in the world book it used to live in before calling it lost.
+    if (!found && archive.round > 0 && !backedUp && !removedOnPurpose) {
+        const recovered = await recoverFromLegacyBook(context, archiveInfo, book);
+        if (recovered) return await readCurrentMemory(context, archiveInfo, recovered, { reviewSource });
+        if (!isSameArchive(getContext(), archiveInfo, context.characterId)) return null;
+        if (markMemoryLost(context, archive)) {
+            archive.memoryLost.cause = 'legacy-missing';
+            await saveChatMetadata(context);
+        }
+        return null;
+    }
+    if (found || !(archive.round > 0) || (book && removedOnPurpose)) {
         changed = reconcileArchiveMetadata(archive, entry, { reviewSource }) || changed;
         // Removed from the records page while this chat was closed: its own copy goes too.
         if (!found && archive.memoryBackup) { delete archive.memoryBackup; changed = true; }
@@ -3382,6 +3429,36 @@ async function readCurrentMemory(context, archiveInfo, book, { reviewSource = fa
     if (archive.memoryLost && found) { delete archive.memoryLost; changed = true; }
     if (backupMemory(archive, entry) || changed) await saveChatMetadata(context);
     return entry;
+}
+
+// Copies this chat's entry out of its old world book into the store. Returns
+// the saved store, or null when no old book holds it. The old book is not changed.
+async function recoverFromLegacyBook(context, archiveInfo, store) {
+    const { archive } = archiveInfo;
+    const candidates = [...new Set([archive.legacyBook, settings.legacyMigration?.from, String(settings.worldBookName ?? '').trim(), LEGACY_BOOK_NAME]
+        .filter(name => typeof name === 'string' && name && name !== STORE_NAME))];
+    let names;
+    try { names = await worldInfoNames(context); }
+    catch { return null; }
+    for (const name of candidates) {
+        if (!names.includes(name)) continue;
+        let legacy;
+        try { legacy = await readWorldBook(context, name); }
+        catch { continue; }
+        const entry = listOwnedEntries(legacy).find(item => entryMetadata(item)?.archiveId === archive.archiveId
+            && entryMetadata(item)?.cardKey === archiveInfo.cardKey && String(item.content ?? '').trim());
+        if (!entry) continue;
+        if (!isSameArchive(getContext(), archiveInfo, context.characterId)) return null;
+        const data = store ?? await ensureStore(context);
+        if (!data) return null;
+        let uid = 0;
+        while (Object.hasOwn(data.entries, uid)) uid += 1;
+        data.entries[uid] = { ...structuredClone(entry), uid, constant: false, disable: true };
+        const saved = await saveVerifiedBook(context, data, book => entryMetadata(book.entries?.[uid])?.archiveId === archive.archiveId);
+        notify('success', `已从旧世界书「${name}」找回这个聊天的大总结。`);
+        return saved;
+    }
+    return null;
 }
 
 async function syncCurrentArchive({ reviewSource = false } = {}) {
@@ -5037,6 +5114,7 @@ function initialize() {
     context.eventSource.on(context.eventTypes.GENERATION_STARTED, () => refreshMemoryInjection());
     if (context.eventTypes.CHAT_COMPLETION_PROMPT_READY) context.eventSource.on(context.eventTypes.CHAT_COMPLETION_PROMPT_READY, onMemoryPromptReady);
     registerMemoryMacro(context);
+    if (context.eventTypes.WORLDINFO_ENTRIES_LOADED) context.eventSource.on(context.eventTypes.WORLDINFO_ENTRIES_LOADED, silenceLegacyEntries);
     context.eventSource.on(context.eventTypes.GENERATION_AFTER_COMMANDS, onGenerationAfterCommands);
     context.eventSource.on(context.eventTypes.GENERATE_AFTER_DATA, onFinalPromptData);
     context.eventSource.on(context.eventTypes.CHAT_COMPLETION_SETTINGS_READY, onMainApiRequest);

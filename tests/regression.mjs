@@ -4592,3 +4592,73 @@ test('the debounced metadata save skips a chat that started loading meanwhile', 
     await new Promise(resolve => setTimeout(resolve, 1100));
     assert.equal(saves, 1);
 });
+
+test('2.0.2: leftover 1.7 entries in a mounted old book never reach any chat, even with the extension off', async () => {
+    for (const enabled of [true, false]) {
+        const f = await fixture({ enabled });
+        Object.assign(f.context.eventTypes, { GENERATION_STARTED: 'start', CHAT_CHANGED: 'changed', CHAT_CREATED: 'created' });
+        f.api.evaluate('renderSettings = async () => {}; restoreUpdateDraft = () => {}; initialize()');
+        await f.api.evaluate('chatSyncChain');
+        const leftover = { ...ownedSummaryEntry(0, 'old-chat'), world: '喵喵大总结世界书' };
+        const other = { uid: 1, content: '别人的条目', constant: true, disable: false, world: '别的书' };
+        const lore = { globalLore: [leftover, other], characterLore: [], chatLore: [structuredClone(leftover)], personaLore: [] };
+        await f.context.eventSource.emit('entries-loaded', lore);
+        assert.deepEqual(lore.globalLore.map(entry => entry.uid), [1], 'only the extension\'s own entries are dropped');
+        assert.equal(lore.chatLore.length, 0);
+        assert.equal(f.writes.length, 0, 'the old book is never written');
+    }
+});
+
+test('2.0.2: an unreadable world-book list is a failed move, not an empty one', async () => {
+    const f = await fixture({ legacyMigration: null });
+    f.context.getWorldInfoNames = () => { throw new Error('列表没加载出来'); };
+    await f.api.evaluate('ensureLegacyMigration()');
+    assert.equal(f.api.state().settings.legacyMigration, null, 'the move is retried on the next start');
+    assert.match(f.api.evaluate('legacyMigrationError'), /列表没加载出来/);
+});
+
+function preStoreChat(f, book = '改过名的书') {
+    f.context.chatMetadata.auto_large_summary = { archiveId: 'archive-a', cardKey: 'a.png', chatId: 'chat-a', chatIntegrity: '',
+        worldBookName: book, round: 1, lastSummarizedThrough: 5, autoTriggerArmed: true };
+}
+
+test('2.0.2: a pre-1.8 chat the move missed is found again in the book it used to live in', async () => {
+    const f = await fixture();
+    await f.context.saveWorldInfo('store', { entries: { 0: ownedSummaryEntry(0, 'other-chat') } });
+    preStoreChat(f);
+    f.sandbox.__fixtures.setLegacyBook({ entries: { 3: ownedSummaryEntry(3, 'archive-a') } });
+    f.context.getWorldInfoNames = () => ['改过名的书'];
+    await f.api.evaluate('syncCurrentArchive()');
+    const archive = f.context.chatMetadata.auto_large_summary;
+    assert.equal(archive.legacyBook, '改过名的书');
+    assert.equal(archive.memoryLost, undefined);
+    assert.equal(archive.round, 1, 'the summary progress is kept');
+    assert.equal(memoryPrompt(f), '总结正文 archive-a');
+    assert.ok(Object.values(f.sandbox.__fixtures.book().entries).some(entry => entry.extensions.auto_large_summary.archiveId === 'archive-a' && entry.disable));
+});
+
+test('2.0.2: a pre-1.8 chat found nowhere stops and asks instead of silently forgetting', async () => {
+    const f = await fixture();
+    await f.context.saveWorldInfo('store', { entries: { 0: ownedSummaryEntry(0, 'other-chat') } });
+    preStoreChat(f);
+    f.context.getWorldInfoNames = () => [];
+    await f.api.evaluate('syncCurrentArchive()');
+    const archive = f.context.chatMetadata.auto_large_summary;
+    assert.equal(archive.memoryLost?.cause, 'legacy-missing');
+    assert.match(f.api.evaluate('memoryBlockReason()'), /旧世界书里的总结没能搬过来（原来在「改过名的书」）/);
+});
+
+test('2.0.2: switching off a chat whose floors the summary hid asks first, and stays on if declined', async () => {
+    const f = await fixture();
+    await f.context.saveWorldInfo('store', { entries: { 0: ownedSummaryEntry(0, 'archive-a') } });
+    await f.api.evaluate('syncCurrentArchive()');
+    for (let i = 0; i <= 5; i++) f.context.chat[i].is_system = true;
+    let asked = '';
+    f.sandbox.window.confirm = text => { asked = text; return false; };
+    assert.equal(await f.api.applyEnabledState(false), false);
+    assert.match(asked, /6 条旧楼层/);
+    assert.equal(f.api.state().settings.enabled, true);
+    f.sandbox.window.confirm = () => true;
+    assert.equal(await f.api.applyEnabledState(false), true);
+    assert.equal(f.api.state().settings.enabled, false);
+});
