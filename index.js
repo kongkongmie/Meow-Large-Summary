@@ -2,7 +2,7 @@ import { LEGACY_DEFAULT_PROMPT, DEFAULT_PROMPT, DEFAULT_MERGED_PROMPT, DEFAULT_S
 import { settingsMarkup, uiIcon } from './modules/settings-ui.js';
 import { renderSummaryReader, memoryExcerpt } from './modules/summary-reader.js';
 import { mountFloatingPanel } from './modules/floating-panel.js';
-import { nativeScript, chatCompletionApi, tokenizerApi, worldInfoNames, inputTokenBudget, isTauriTavernHost } from './modules/host-api.js';
+import { nativeScript, chatCompletionApi, tokenizerApi, regexApi, worldInfoNames, inputTokenBudget, isTauriTavernHost } from './modules/host-api.js';
 import { activeRecords, archiveTransition, branchRecords, combineRecords, consecutiveRanges, createHistoryDigestReader, entryRevision, historyDigest, memoryUpdateCheckpoint, messageFingerprint, recoveryMatches, sourceChangeAccepted, sourceDescription, summarySourceChanged, summaryScope, summaryResultText, automaticStatus, tokenComparisonText, textDigest, visibilityChanges } from './modules/summary-model.js';
 import { createCoveragePlan, captureCoverageSources, createCoverageVerifier, matchesRequestBody, thresholdBudgetWarning } from './modules/source-coverage.js';
 import { readWorldBook } from './modules/world-book.js';
@@ -12,6 +12,7 @@ import { fetchJson, combineRequestSignals, createIdleWatchdog } from './modules/
 import { tauriPromptPreview } from './modules/tauri-prompt-preview.js';
 import { completionFailure, promptContainsText, summaryOutputFailure } from './modules/generation-validation.js';
 import { buildSummaryMessages, buildSummaryTextPrompt, SUMMARY_TASK_INSTRUCTION } from './modules/summary-prompt.js';
+import { buildDirectRequest, buildSourceRequest, flattenRequest, insertWorldInfo, sourceRequestText, TASK_HEAD, MATERIAL_HEAD, MATERIAL_END, visibleHistory } from './modules/summary-request.js';
 import { readSummaryStream, summaryResponseError, supportsSummaryStream } from './modules/summary-stream.js';
 import { applyGeminiShield, collectGoogleStream, geminiShieldInputEnabled, isGeminiTarget, readWholeBody, unwrapShieldOutput } from './modules/gemini-shield.js';
 import { downloadText } from './modules/text-export.js';
@@ -20,7 +21,7 @@ import { createSummaryJobStore, generateSummaryJob, summaryConnectionSignature }
 
 const MODULE_NAME = 'auto_large_summary';
 const ENTRY_MARKER = 'auto_large_summary';
-const EXTENSION_VERSION = '2.0.2';
+const EXTENSION_VERSION = '2.1.0';
 const SECONDARY_MAX_TOKENS = 65536;
 const SUMMARY_INJECTION_ID = 'meow_large_summary_instruction';
 // 2.0: the saved memory is injected by the extension itself (no world book).
@@ -109,7 +110,7 @@ const EXTERNAL_ROUTE_FIELDS = ['chat_completion_source', 'model', 'secret_id', '
     'custom_prompt_post_processing', 'max_tokens', 'temperature'];
 const capabilities = Object.freeze(Object.assign(['runManual.template', 'compress', 'inputCap', 'geminiShield', 'externalRoute', 'memoryStore', 'memoryMacro', 'memoryEdit'],
     { externalRoute: true, memoryStore: true, memoryMacro: true, memoryEdit: true }));
-const SETTING_FIELDS = ['enabled', 'autoEnabled', 'streamSummary', 'geminiShieldInput', 'geminiShieldOutput', 'threshold', 'keepRecent', 'memoryPosition', 'depth', 'memoryRole', 'mode', 'promptStyle', 'instructionPosition', 'instructionDepth', 'instructionRole', 'apiMode', 'secondaryUrl', 'secondaryKey', 'secondaryModel', 'secondaryModels', 'inputCap', 'inputCapTokens', 'compressTarget'];
+const SETTING_FIELDS = ['enabled', 'autoEnabled', 'streamSummary', 'geminiShieldInput', 'geminiShieldOutput', 'threshold', 'keepRecent', 'memoryPosition', 'depth', 'memoryRole', 'mode', 'promptStyle', 'instructionPosition', 'instructionDepth', 'instructionRole', 'apiMode', 'secondaryUrl', 'secondaryKey', 'secondaryModel', 'secondaryModels', 'inputCap', 'inputCapTokens', 'compressTarget', 'summaryWorldInfo'];
 const INSTRUCTION_POSITIONS = { tail: null, before: 2, after: 0, depth: 1 };
 
 function setStatus(message) {
@@ -637,7 +638,11 @@ function onMainApiRequest(data) {
             getContext()?.stopGeneration?.();
             return;
         }
-        if (summaryRequest.sourceOnly) data.messages = [{ role: 'user', content: summaryRequest.prompt }];
+        if (summaryRequest.messages) {
+            data.messages = withSummaryWorldInfo(structuredClone(summaryRequest.messages), summaryRequest.worldInfo);
+            if (activeRun) activeRun.lastSentText = flattenRequest(data.messages);
+        }
+        else if (summaryRequest.sourceOnly) data.messages = [{ role: 'user', content: summaryRequest.prompt }];
         // Keep the host's assembled facts, but do not execute its roleplay preset
         // as system instructions while asking for a historical summary.
         else if (summaryRequest.position === 'tail') data.messages = buildSummaryMessages(data.messages, summaryRequest.prompt);
@@ -1026,7 +1031,9 @@ function scheduleModelFetch() {
 
 function createSummaryCoverage(context) { return createCoveragePlan(context.chat); }
 
-async function requestMainApiSummary(context, prompt, { sourceOnly = false, resolvedRoute = null } = {}) {
+async function requestMainApiSummary(context, prompt, { sourceOnly = false, resolvedRoute = null, messages = null } = {}) {
+    // 2.1: a request built by the extension replaces whatever the host assembled.
+    if (messages) { prompt = flattenRequest(messages); sourceOnly = true; }
     if (typeof context.generate !== 'function') throw new Error('当前酒馆缺少后台生成接口。');
     const secondary = settings.apiMode === 'secondary' ? getSecondaryConfig() : null;
     const route = settings.apiMode === 'external' ? resolvedRoute ?? await resolveExternalRoute() : null;
@@ -1039,9 +1046,14 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
         prompt, position: settings.instructionPosition, archiveInfo, characterId: context.characterId,
         native: true, afterCommands: true, sending: true, sent: false,
         expectedBody: null, rawText: null, cancelled: false,
-        secondary, external, sourceOnly, coverage: sourceOnly ? null : createSummaryCoverage(context),
+        secondary, external, sourceOnly, messages, coverage: sourceOnly ? null : createSummaryCoverage(context),
     };
     summaryRequest = request;
+    // 2.1: world info is optional (off by default). The quiet run still scans it;
+    // the activated entries are kept so the built request can carry them.
+    const worldInfoEvent = messages && settings.summaryWorldInfo ? context.eventTypes?.WORLD_INFO_ACTIVATED : null;
+    const captureWorldInfo = entries => { if (summaryRequest === request && Array.isArray(entries)) request.worldInfo = entries; };
+    if (worldInfoEvent) context.eventSource.on(worldInfoEvent, captureWorldInfo);
     const capturePrompt = async (data, dryRun) => {
         if (summaryRequest !== request || !request.coverage || dryRun || data?.dryRun) return;
         const assembled = data?.chat ?? data?.prompt ?? data?.input;
@@ -1105,7 +1117,7 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
         }
         if (observing && secondary && request.expectedBody && !matches && typeof init?.body === 'string'
             && generationUrl
-            && init.body.includes(JSON.stringify(request.prompt).slice(1, -1))) {
+            && init.body.includes(JSON.stringify(request.messages ? SUMMARY_TASK_INSTRUCTION : request.prompt).slice(1, -1))) {
             if (task && request.coverage) task.coverageBlocked = true;
             request.error = new Error('副 API 的最终请求与酒馆组装的内容不同，已停止本次总结。请检查会改写模型请求的扩展后重试。');
             throw request.error;
@@ -1256,6 +1268,7 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
     } finally {
         watchdog.dispose();
         for (const event of coverageEvents) context.eventSource.removeListener?.(event, capturePrompt);
+        if (worldInfoEvent) context.eventSource.removeListener?.(worldInfoEvent, captureWorldInfo);
         observing = false;
         request.expectedBody = null;
         request.rawText = null;
@@ -1266,6 +1279,33 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
         }
         summaryRequest = null;
     }
+}
+
+// 2.1: optional world info, right after the task head, in the host's order.
+function withSummaryWorldInfo(messages, entries) {
+    if (!settings.summaryWorldInfo || !Array.isArray(entries) || !entries.length) return messages;
+    const context = getContext();
+    const texts = [...entries].sort((a, b) => (Number(a?.order) || 0) - (Number(b?.order) || 0))
+        .map(entry => String(entry?.content ?? ''))
+        .map(text => typeof context?.substituteParams === 'function' ? String(context.substituteParams(text) ?? '') : text)
+        .filter(text => text.trim());
+    return insertWorldInfo(messages, texts);
+}
+
+// 2.1: every model call of a summary adds what it sent and what came back.
+async function addRunTokens(context, task, sent, received) {
+    const tokens = task.tokens ??= { input: 0, output: 0, calls: 0, estimated: false };
+    const [input, output] = await Promise.all([countSummaryTokens(context, String(sent ?? '')), countSummaryTokens(context, String(received ?? ''))]);
+    tokens.input += input.tokens;
+    tokens.output += output.tokens;
+    tokens.calls += 1;
+    tokens.estimated ||= input.estimated || output.estimated;
+}
+
+function runTokenText(tokens, label = '本次') {
+    if (!tokens?.calls) return '';
+    const approx = tokens.estimated ? '约 ' : '';
+    return `${label}大总结发送 ${approx}${tokens.input.toLocaleString()} token，生成 ${approx}${tokens.output.toLocaleString()} token${tokens.calls > 1 ? `（共 ${tokens.calls} 次请求）` : ''}。`;
 }
 
 function getContext() {
@@ -2294,9 +2334,7 @@ function canSummarize(context = getContext(), automatic = false) {
 }
 
 function sourceTaskPrompt(task, template, source) {
-    return `任务：${task}。下面的资料是本次唯一事实来源；模板中的“上文”“全部剧情”均仅指这些资料。\n`
-        + `保留重要事实、人物关系和未解决事项，去除重复描述。只输出整理后的总结正文。\n\n格式要求：\n${template}`
-        + `\n\n【资料开始】\n${source}\n【资料结束】\n\n请完成“${task}”，不引用资料以外的聊天剧情。`;
+    return sourceRequestText(task, template, source);
 }
 
 async function retainCurrentMemory() {
@@ -2677,7 +2715,7 @@ async function generateResumableSummary(context, { archiveId, sourceChat, source
     assertSummaryActive();
     const signatureParts = [sourceDigest, sourceChat.map(message => Boolean(message?.is_system)),
         beforeRevision, operation, mode, prompt, keepRecent, compressTarget, settings.inputCap, settings.inputCapTokens, settings.apiMode, settings.secondaryUrl, settings.secondaryModel,
-        settings.instructionPosition, settings.instructionDepth, settings.instructionRole, STORE_NAME, summaryConnectionSignature(context)];
+        settings.instructionPosition, settings.instructionDepth, settings.instructionRole, STORE_NAME, settings.summaryWorldInfo, summaryConnectionSignature(context)];
     if (resolvedRoute) {
         const { route, fields } = resolvedRoute;
         signatureParts.push(route.id, fields.chat_completion_source, fields.model, fields.custom_url, fields.reverse_proxy,
@@ -2702,13 +2740,33 @@ async function generateResumableSummary(context, { archiveId, sourceChat, source
     };
     const background = operation === 'rebuild' ? checkpoint.content : beforeEntry?.content ?? '';
     const previousEnd = operation === 'rebuild' ? checkpoint.sourceEnd : entryMetadata(beforeEntry)?.sourceEnd ?? -1;
+    // 2.1: the floors go out as the host would send them (prompt regex applied).
+    let regex = null;
+    try { regex = await regexApi(); } catch { regex = null; }
+    check();
+    const history = visibleHistory(sourceChat, regex);
+    const sentText = new Map(history.map(item => [item.index, item.text]));
+    const sendBuilt = async messages => {
+        const run = activeRun;
+        const sent = flattenRequest(messages);
+        if (run) run.lastSentText = null;
+        const text = await requestMainApiSummary(context, sent, { messages, resolvedRoute, sourceOnly: true });
+        if (run) await addRunTokens(context, run, run.lastSentText ?? sent, text);
+        return text;
+    };
+    check();
     const sources = MERGE_ONLY.has(operation) ? [{ label: '已有总结', text: background }]
         : sourceChat.flatMap((message, index) => !message || index <= previousEnd
             || (operation === 'summary' && message.is_system) ? []
-            : [{ label: `第 ${index} 层 · ${message.name ?? (message.is_user ? '用户' : '角色')}`, text: String(message.mes ?? '') }]);
+            : [{ label: `资料段 ${index + 1} · ${message.name ?? (message.is_user ? '用户' : '角色')}`,
+                text: sentText.get(index) ?? (message.is_system ? String(message.mes ?? '') : '') }]);
     let budget = await inputTokenBudget(context);
     check();
     budget = summaryInputBudget(budget);
+    // 2.1: every request also carries the task head and the closing lines.
+    const overhead = (await countSummaryTokens(context, [TASK_HEAD, MATERIAL_HEAD, MATERIAL_END].join('\n\n'))).tokens;
+    check();
+    budget = Math.max(1, budget - overhead);
     const count = async text => {
         if (text.length * 3 <= budget) return text.length * 3;
         if (typeof context.getTokenCountAsync !== 'function') return text.length * 3;
@@ -2723,11 +2781,13 @@ async function generateResumableSummary(context, { archiveId, sourceChat, source
     let summary = await generateSummaryJob({ job, sources, background: MERGE_ONLY.has(operation) ? '' : background,
         merge: mode === 'merged', combineNewSegments, promptFor, count, budget, check, save: saveSummaryJob,
         progress: part => { activeRun.part = part; activeRun.stream = null; syncTaskState(); },
-        generate: text => requestMainApiSummary(context, text, { sourceOnly: true, resolvedRoute }),
+        generate: text => sendBuilt(buildSourceRequest({ prompt: text })),
         // Appended messages after a stop belong to the next task. The resumed
         // task uses its original source range, rather than the live full prompt.
         nativeGenerate: job.segmented || context.chat.length !== sourceChat.length ? null
-            : () => requestMainApiSummary(context, prompt, { sourceOnly: operation !== 'summary', resolvedRoute }),
+            : () => sendBuilt(operation === 'summary'
+                ? buildDirectRequest({ history, memory: background, template: prompt })
+                : buildSourceRequest({ prompt })),
     });
     if (operation === 'compress') {
         let measurement = await countSummaryTokens(context, summary);
@@ -2740,7 +2800,7 @@ async function generateResumableSummary(context, { archiveId, sourceChat, source
             activeRun.part = `压缩第 ${round}/${COMPRESS_ROUNDS} 轮`;
             activeRun.stream = null;
             syncTaskState();
-            const text = String(await requestMainApiSummary(context, roundPrompt, { sourceOnly: true, resolvedRoute })).trim();
+            const text = String(await sendBuilt(buildSourceRequest({ prompt: roundPrompt }))).trim();
             check();
             if (!text) break;
             summary = text;
@@ -3058,6 +3118,10 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         delete currentArchive.undoAtLength;
         if (operation === 'rebuild' && currentArchive.branch) currentArchive.branch.needsRebuild = false;
         currentArchive.worldBookName = STORE_NAME;
+        if (activeRun.tokens?.calls) {
+            currentArchive.lastRunTokens = { ...activeRun.tokens, at: new Date().toISOString() };
+            notify('info', runTokenText(activeRun.tokens), '喵喵大总结', { timeOut: 10000 });
+        }
         backupMemory(currentArchive, persistedEntry);
         await saveChatMetadata(latestContext);
         if (settings.pendingRetries.includes(archiveInfo.archive.archiveId)) {
@@ -4449,7 +4513,7 @@ function syncActionState() {
     setUiText('.als-home-status-detail', showAutoReason ? autoState.reason : '');
     setUiHidden('.als-world-book-edit', !edited);
     setUiText('.als-summary-result', summaryResultText(journal));
-    setUiText('.als-token-comparison', tokenComparisonText(archive?.lastSummaryTokens, journal));
+    setUiText('.als-token-comparison', [runTokenText(archive?.lastRunTokens, '上次'), tokenComparisonText(archive?.lastSummaryTokens, journal)].filter(Boolean).join(' '));
     const suggested = canRestoreBackup ? ['.als-restore-backup', '从聊天存档恢复总结']
         : lost && canRestoreHidden ? ['.als-restore-orphaned', '恢复隐藏的原文']
         : archive?.pendingContinuation ? ['.als-book-check', '重试导入总结']
@@ -4512,6 +4576,7 @@ function populateSettingsDraft() {
         apiMode: '.als-api-mode', secondaryUrl: '.als-secondary-url',
         secondaryKey: '.als-secondary-key', secondaryModel: '.als-secondary-model',
         inputCap: '.als-input-cap', inputCapTokens: '.als-input-cap-tokens', compressTarget: '.als-compress-target',
+        summaryWorldInfo: '.als-summary-world-info',
     };
     for (const [key, selector] of Object.entries(controls)) {
         const input = ui.querySelector(selector);
@@ -4816,6 +4881,7 @@ async function renderSettings() {
         });
         ui.querySelector(selector).addEventListener('change', scheduleModelFetch);
     }
+    bindInput('.als-summary-world-info', 'summaryWorldInfo', Boolean);
     bindInput('.als-instruction-position', 'instructionPosition', String);
     bindInput('.als-instruction-depth', 'instructionDepth', value => Math.min(10000, Math.max(0, Math.floor(Number(value) || 0))));
     bindInput('.als-instruction-role', 'instructionRole', Number);

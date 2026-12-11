@@ -286,79 +286,6 @@ test('summary stream on an older WebView uses the existing host fetch bridge and
 const bookEntry = f => Object.values(f.writes.at(-1)?.data.entries ?? {}).find(entry =>
     entry.extensions?.auto_large_summary?.archiveId === f.api.evaluate('getContext().chatMetadata.auto_large_summary?.archiveId'));
 
-for (const scenario of ['full', 'sparse', 'trimmed', 'transformed', 'missing-event', 'missing-interceptor', 'macro', 'text-full', 'text-trimmed', 'reserialized', 'final-text-changed', 'secondary-unobserved', 'secondary-reserialized']) {
-    test(`summary coverage ${scenario}: no extra model call and no unsafe hide`, async () => {
-        const secondary = scenario.startsWith('secondary-');
-        const f = await fixture({ autoEnabled: false, streamSummary: false, apiMode: secondary ? 'secondary' : 'main',
-            secondaryUrl: 'https://secondary.test/v1', secondaryModel: 'test' });
-        f.prepareSummary({ nativeRequest: true, coverage: true });
-        const textCompletion = scenario.startsWith('text-');
-        f.context.mainApi = textCompletion ? 'kobold' : 'openai';
-        if (scenario === 'sparse') {
-            for (const index of [2, 23, 29]) delete f.context.chat[index];
-        }
-        const original = structuredClone(f.context.chat);
-        const fetch = f.sandbox.fetch;
-        let calls = 0;
-        f.sandbox.fetch = async (url, init) => {
-            if (!url.includes('/generate')) return fetch(url, init);
-            calls++;
-            assert.ok(!init.body.includes('MEWO_VERIFY'), 'coverage never adds source markers');
-            return new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '完整总结' } }] }));
-        };
-        f.context.generate = async () => {
-            f.api.onGenerationAfterCommands('quiet', {}, false);
-            const core = f.context.chat.filter(message => !message.is_system).map((message, index) => ({ ...message, index }));
-            if (scenario === 'transformed') core[0].mes = '<% if (true) { %>楼层零<% } %>';
-            if (scenario === 'macro') {
-                core[0].mes = '{{user}}的承诺';
-                f.context.substituteParamsExtended = text => text.replace('{{user}}', '旅行者');
-            }
-            if (scenario !== 'missing-interceptor') f.interceptor(core, 120000, () => assert.fail('unexpected abort'), 'quiet');
-            const messages = core.slice(scenario.endsWith('trimmed') ? 25 : 0).map(message => ({ role: message.is_user ? 'user' : 'assistant', content: message.mes }));
-            if (textCompletion) {
-                const payload = { prompt: messages.map(message => message.content).join('\n'), max_length: 4096 };
-                await f.context.eventSource.emit('after-data', payload, false);
-                f.api.onFinalPromptData(payload, false);
-                const response = await f.sandbox.fetch('/api/backends/kobold/generate', { body: JSON.stringify(payload) });
-                return (await response.json()).choices[0].message.content;
-            }
-            if (scenario === 'macro') messages[0].content = '旅行者的承诺';
-            if (scenario !== 'missing-event') await f.context.eventSource.emit('prompt-ready', { chat: messages, dryRun: false });
-            if (scenario === 'transformed') messages[0].content = '楼层零';
-            const payload = { type: 'quiet', model: 'mock', messages };
-            f.api.onMainApiRequest(payload);
-            if (scenario === 'secondary-unobserved') return '宿主已返回正文，最终发送过程不可见';
-            if (scenario === 'final-text-changed') payload.messages[0].content += '额外文字';
-            const body = scenario.endsWith('reserialized') ? JSON.stringify(Object.fromEntries(Object.entries(payload).reverse()), null, 2) : JSON.stringify(payload);
-            const response = await f.sandbox.fetch('/api/backends/chat-completions/generate', { body });
-            return (await response.json()).choices[0].message.content;
-        };
-        const completed = await f.api.runLargeSummary({ manual: true });
-        const passes = ['full', 'sparse', 'transformed', 'macro', 'text-full', 'reserialized', 'secondary-reserialized'].includes(scenario);
-        assert.equal(calls, passes || scenario === 'final-text-changed' ? 1 : 0);
-        assert.equal(Boolean(completed), passes);
-        const expectedHide = scenario === 'sparse' ? '/hide 0-7' : '/hide 0-9';
-        assert.deepEqual(f.executed, passes ? [expectedHide] : []);
-        if (scenario === 'sparse') {
-            assert.equal(f.context.chat.filter(message => !message.is_system).length, 20);
-            assert.equal(bookEntry(f).extensions.auto_large_summary.lastOperation.changes.length, 7);
-        }
-        assert.equal(f.api.state().sendLockDepth, 0);
-        assert.equal(f.handlers.get('prompt-ready')?.size ?? 0, 0, 'observer removed');
-        assert.equal(f.handlers.get('after-data')?.size ?? 0, 0, 'text observer removed');
-        if (!passes) {
-            assert.deepEqual(f.context.chat, original);
-            assert.equal(f.writes.length, 0);
-            assert.equal(f.context.chatMetadata.auto_large_summary.coverageBlocked, true);
-            assert.equal(f.controls.get('.als-rebuild').hidden, true);
-            assert.equal(f.api.evaluate('summaryJob(getContext().chatMetadata.auto_large_summary.archiveId)'), null);
-            if (scenario === 'final-text-changed' || scenario === 'secondary-unobserved') assert.match(f.controls.get('.als-status').textContent, /最终请求.*手改/);
-            assert.equal(f.api.evaluate('canSummarize(getContext(), true)'), false);
-        }
-    });
-}
-
 for (const [label, shield, expectRoles, target] of [
     ['Gemini 4 default', {}, ['user', 'assistant', 'tool']],
     ['PG Gemini 4 custom relay default', {}, ['user', 'assistant', 'tool'], { chat_completion_source: 'custom', model: 'pg-gemini-4-hydrogen' }],
@@ -367,7 +294,7 @@ for (const [label, shield, expectRoles, target] of [
     ['input', { geminiShieldInput: true, geminiShieldOutput: false }, ['user', 'assistant', 'tool']],
     ['input+output', { geminiShieldInput: true, geminiShieldOutput: true }, ['system', 'user', 'assistant', 'tool']],
 ]) {
-    test(`Gemini shield ${label}: coverage still verified, wire request wrapped, summary saved`, async () => {
+    test(`Gemini shield ${label}: history as turns, task wrapped, summary saved`, async () => {
         const f = await fixture({ autoEnabled: false, streamSummary: false, ...shield });
         f.prepareSummary({ nativeRequest: true, coverage: true });
         f.context.mainApi = 'openai';
@@ -396,13 +323,16 @@ for (const [label, shield, expectRoles, target] of [
         const completed = await f.api.runLargeSummary({ manual: true });
         assert.ok(completed, 'summary completed');
         assert.ok(sent, 'one model call');
-        const roles = sent.messages.map(message => message.role);
-        assert.deepEqual(roles.filter(role => role !== 'system'), expectRoles.filter(role => role !== 'system'));
+        // 2.1: the history goes out as the chat's own turns; a shield wraps only the task at the end.
+        assert.ok(sent.messages.some(message => message.content === f.context.chat.find(m => !m.is_system).mes), 'history sent as turns');
         if (expectRoles.includes('tool')) {
             assert.equal(sent.messages.at(-1).role, 'tool');
-            assert.ok(!sent.messages.slice(0, -1).some(message => String(message.content ?? '').includes(f.context.chat.find(m => !m.is_system).mes)), 'source only inside the tool result');
+            assert.match(JSON.stringify(sent.messages.at(-1)), /总结模板/, 'the task travels in the tool result');
             assert.equal(sent.custom_prompt_post_processing, 'semi_tools');
-        } else assert.equal(sent.tools, undefined);
+        } else {
+            assert.equal(sent.tools, undefined);
+            assert.match(String(sent.messages.filter(message => message.role !== 'system').at(-1).content), /总结模板/);
+        }
         assert.equal(sent.stream, Boolean(shield.geminiShieldOutput));
         assert.match(bookEntry(f).content, shield.geminiShieldOutput ? /工具交回的总结/ : /完整总结/);
         assert.deepEqual(f.executed, ['/hide 0-9']);
@@ -887,7 +817,7 @@ test('integration manual summary overrides this run only and preserves unsaved s
         requestMainApiSummary = async (context, prompt) => { __fixtures.usedPrompt = prompt; return 'summary result'; };`);
     const before = structuredClone(f.api.state().settings);
     assert.equal(await f.sandbox.window.MeowLargeSummary.runManual({ mode: 'merged' }), true);
-    assert.equal(f.sandbox.__fixtures.usedPrompt, 'merged-template');
+    assert.match(f.sandbox.__fixtures.usedPrompt, /总结模板：\nmerged-template/);
     assert.deepEqual(structuredClone(f.api.state().settings), before);
     assert.equal(f.api.evaluate('settingsDraft.keepRecent'), 7);
     assert.equal(bookEntry(f).extensions.auto_large_summary.records.at(-1).mode, 'merged');
@@ -1640,7 +1570,7 @@ test('normal summaries and source-only compaction use the saved style, not unsav
         let calls = 0;
         f.sandbox.__fixtures.capture = (prompt, options) => {
             calls++;
-            assert.ok(prompt.includes(expected + (options.sourceOnly ? '合并' : '新增')));
+            assert.ok(prompt.includes(expected + (prompt.includes('仅合并已有总结') ? '合并' : '新增')));
             return `结果 ${calls}`;
         };
         f.api.evaluate('requestMainApiSummary = async (_context, prompt, options) => __fixtures.capture(prompt, options);');
@@ -1959,7 +1889,7 @@ for (const failure of ['missing', 'rejected', 'invalid']) test(`external ${failu
     assert.equal(f.api.state().sendLockDepth, 0);
 });
 
-for (const failure of ['changed-request', 'missing-history']) test(`external ${failure} blocks the actual request before sending`, async () => {
+for (const failure of ['changed-request']) test(`external ${failure} blocks the actual request before sending`, async () => {
     const f = await fixture({apiMode:'external'});
     f.prepareSummary({nativeRequest:true,coverage:true});
     f.sandbox.window.MeowLargeSummary.setExternalRoute({id:'test',label:'test',resolve:async () => ({chat_completion_source:'custom',model:'test'})});
@@ -1984,7 +1914,6 @@ for (const failure of ['changed-request', 'missing-history']) test(`external ${f
     assert.equal(calls, 0);
     assert.equal(f.writes.length, 0);
     assert.equal(f.executed.length, 0);
-    assert.equal(f.context.chatMetadata.auto_large_summary.coverageBlocked, true);
     assert.equal(f.api.state().sendLockDepth, 0);
 });
 
@@ -2120,41 +2049,6 @@ test('finishing a model pull while sending is locked does not leave the model bu
     assert.equal(f.controls.get('.als-model-fetch').disabled, false);
 });
 
-for (const failure of [false, true]) {
-    test(`secondary depth injection restores the previous extension prompt after ${failure ? 'failure' : 'success'}`, async () => {
-        const f = await fixture({ apiMode: 'secondary', secondaryUrl: 'https://secondary.test/v1', secondaryModel: 'chosen', instructionPosition: 'depth', instructionDepth: 0, instructionRole: 0 });
-        f.prepareSummary({ nativeRequest: true });
-        const id = 'meow_large_summary_instruction';
-        const previous = { value: '原来的注入' };
-        f.context.extensionPrompts = { [id]: previous };
-        f.context.setExtensionPrompt = (key, value, position, depth, scan, role) => {
-            assert.equal(position, 1);
-            assert.equal(depth, 0);
-            assert.equal(role, 0);
-            f.context.extensionPrompts[key] = { value };
-        };
-        const realFetch = f.sandbox.fetch;
-        f.sandbox.fetch = async (url, init) => {
-            if (url !== '/api/backends/chat-completions/generate') return realFetch(url, init);
-            const payload = JSON.parse(init.body);
-            assert.equal(payload.messages[0].role, 'system');
-            assert.equal(payload.messages[0].content, f.api.state().settings.prompt);
-            assert.equal(payload.messages.length, 2, 'depth mode must not also add a tail instruction');
-            return failure ? new Response('{}', { status: 500 }) : new Response(JSON.stringify({ choices: [{ message: { content: '正确正文' } }] }));
-        };
-        f.context.generate = async () => {
-            const payload = { type: 'quiet', messages: [{ role: 'system', content: f.context.extensionPrompts[id].value }, { role: 'user', content: '剧情' }] };
-            f.api.onMainApiRequest(payload);
-            const response = await f.sandbox.fetch('/api/backends/chat-completions/generate', { body: JSON.stringify(payload) });
-            return (await response.json()).text;
-        };
-        await f.api.runLargeSummary();
-        assert.equal(f.context.extensionPrompts[id], previous);
-        assert.equal(f.writes.length, failure ? 0 : 2); // Summary commit, then confirmed hide completion.
-        assert.equal(f.executed.length, failure ? 0 : 1);
-        assert.equal(f.api.state().sendLockDepth, 0);
-    });
-}
 
 test('invalid post-summary token counts cannot rearm automatic generation', async () => {
     const f = await fixture();
@@ -2949,6 +2843,8 @@ test('disabling automatic summaries during the request discards the result', asy
 test('native quiet flow isolates the summary task, sends once, and filters raw reasoning', async () => {
     const f = await fixture();
     f.prepareSummary({ nativeRequest: true });
+    f.context.mainApi = 'openai';
+    f.context.chatCompletionSettings = { prompts: [{ identifier: 'main', content: '主提示词：只写正文' }, { identifier: 'jailbreak', content: '预设其他条目' }] };
     const body = '<details><summary>大总结</summary>正文</details>';
     const rawText = `<star_cot>推理</star_cot>\n${body}`;
     f.context.extractMessageFromData = data => data.message;
@@ -2958,13 +2854,18 @@ test('native quiet flow isolates the summary task, sends once, and filters raw r
         if (!url.includes('/chat-completions/generate')) return realFetch(url, init);
         modelCalls++;
         const payload = JSON.parse(init.body);
-        assert.equal(payload.messages.length, 2);
+        // 2.1: preset head, the chat's own turns, the task, the thinking tail. Nothing the host assembled.
+        const text = JSON.stringify(payload.messages);
+        assert.ok(!text.includes('roleplay-preset') && !text.includes('"history"'), 'host assembly is replaced');
+        assert.ok(!text.includes('原角色'), 'no per-message role labels');
+        assert.ok(!text.includes('主提示词：只写正文'), 'the preset stays out');
         assert.equal(payload.messages[0].role, 'system');
-        assert.ok(payload.messages[0].content.includes(f.api.state().settings.prompt));
-        assert.ok(!payload.messages[0].content.includes('roleplay-preset'));
-        assert.equal(payload.messages[1].role, 'user');
-        assert.ok(payload.messages[1].content.includes('roleplay-preset'));
-        assert.ok(payload.messages[1].content.includes('history'));
+        assert.match(payload.messages[0].content, /^【任务说明】\n本次是历史资料总结任务[\s\S]*\n\n以下是所需资料：$/);
+        assert.deepEqual(payload.messages[1], { role: 'user', content: '楼层 0' });
+        assert.equal(payload.messages[2].role, 'assistant');
+        const task = payload.messages.at(-1);
+        assert.equal(task.role, 'user');
+        assert.equal(task.content, `总结模板：\n${f.api.state().settings.prompt}\n\n【资料结束】请依据以上资料按照模板要求执行总结，不生成新剧情。`);
         assert.equal(payload.tools, undefined);
         return new Response(JSON.stringify({ message: rawText }));
     };
@@ -4404,7 +4305,7 @@ test('integration template override runs once without saving and new options are
     assert.ok(api.getState().capabilities.includes('runManual.template'));
     assert.ok(api.getState().capabilities.includes('compress'));
     assert.equal(await api.runManual({ mode: 'merged', template: '蓝图的单次模板' }), true);
-    assert.equal(f.sandbox.__fixtures.usedPrompt, '蓝图的单次模板');
+    assert.match(f.sandbox.__fixtures.usedPrompt, /总结模板：\n蓝图的单次模板/);
     assert.deepEqual(structuredClone(f.api.state().settings), before);
     await assert.rejects(api.runManual({ operation: 'compact', template: 'x' }), /template/);
     await assert.rejects(api.runManual({ template: '  ' }), /template/);
@@ -4661,4 +4562,61 @@ test('2.0.2: switching off a chat whose floors the summary hid asks first, and s
     f.sandbox.window.confirm = () => true;
     assert.equal(await f.api.applyEnabledState(false), true);
     assert.equal(f.api.state().settings.enabled, false);
+});
+
+test('2.1: a summary request is task head + visible turns + saved summary + template + closing line, and reports its tokens', async () => {
+    const f = await fixture({ autoEnabled: false });
+    f.prepareSummary();
+    f.context.mainApi = 'openai';
+    f.context.chatCompletionSettings = { prompts: [{ identifier: 'main', content: '预设头部' }, { identifier: 'nsfw', content: '预设写作规则' }] };
+    f.context.extensionPrompts.other_extension = { value: '别的插件注入' };
+    assert.equal(await f.api.runLargeSummary({ manual: true }), true);
+    assert.deepEqual(f.executed, ['/hide 0-9']);
+    f.context.chat.push(...Array.from({ length: 12 }, (_, i) => ({ mes: `新剧情 ${i}`, name: i % 2 ? '角色 A' : '用户', is_user: !(i % 2), is_system: false })));
+    f.api.evaluate(`requestMainApiSummary = async (_context, prompt, options) => { __fixtures.sent = options.messages; return '第二次总结'; };`);
+    f.notices.length = 0;
+    assert.equal(await f.api.runLargeSummary({ manual: true }), true);
+    const sent = JSON.parse(JSON.stringify(f.sandbox.__fixtures.sent));
+    const text = JSON.stringify(sent);
+    assert.match(sent[0].content, /^【任务说明】/);
+    assert.ok(!text.includes('预设头部') && !text.includes('预设写作规则') && !text.includes('别的插件注入'), 'the preset and injections stay out');
+    assert.ok(!sent.some(message => message.content === '楼层 3'), 'hidden floors stay hidden');
+    assert.ok(sent.some(message => message.content === '楼层 10') && sent.some(message => message.content === '新剧情 11'));
+    const memory = sent.findIndex(message => String(message.content).startsWith('【历史大总结】'));
+    assert.ok(memory > sent.findIndex(message => message.content === '新剧情 11'), 'saved summary after the history');
+    assert.match(sent[memory].content, /事件记录/);
+    assert.match(sent.at(-1).content, /^总结模板：[\s\S]*【资料结束】请依据以上资料按照模板要求执行总结，不生成新剧情。$/);
+    assert.ok(!text.includes('资料段') && !text.includes('原角色'));
+    assert.ok(f.notices.some(notice => /本次大总结发送 .*token，生成 .*token/.test(String(notice.args[0]))), 'token report shown');
+    assert.ok(f.context.chatMetadata.auto_large_summary.lastRunTokens.input > 0);
+});
+
+for (const on of [false, true]) test(`2.1: world info in a summary request is ${on ? 'sent after the task head when chosen' : 'left out by default'}`, async () => {
+    const f = await fixture({ autoEnabled: false, streamSummary: false, summaryWorldInfo: on });
+    f.prepareSummary({ nativeRequest: true });
+    f.context.mainApi = 'openai';
+    f.context.chatCompletionSettings = { prompts: [{ identifier: 'main', content: '预设头部' }] };
+    f.context.eventTypes.WORLD_INFO_ACTIVATED = 'wi-activated';
+    f.context.extractMessageFromData = data => data.message;
+    const realFetch = f.sandbox.fetch;
+    let sent = null;
+    f.sandbox.fetch = async (url, init) => {
+        if (!url.includes('/chat-completions/generate')) return realFetch(url, init);
+        sent = JSON.parse(init.body);
+        return new Response(JSON.stringify({ message: '<details><summary>大总结</summary>正文</details>' }));
+    };
+    f.context.generate = async type => {
+        f.api.onGenerationAfterCommands(type, {}, false);
+        f.interceptor([], 60000, () => {}, type);
+        await f.context.eventSource.emit('wi-activated', [{ content: '条目乙', order: 2 }, { content: '条目甲', order: 1 }]);
+        const payload = { type, messages: [{ role: 'system', content: '宿主组装' }] };
+        f.api.onMainApiRequest(payload);
+        await f.sandbox.fetch('/api/backends/chat-completions/generate', { body: JSON.stringify(payload) });
+        return '';
+    };
+    assert.equal(await f.api.runLargeSummary({ manual: true }), true);
+    assert.match(sent.messages[0].content, /^【任务说明】/);
+    if (on) assert.equal(sent.messages[1].content, '【世界书】\n条目甲\n\n条目乙');
+    else assert.ok(!JSON.stringify(sent.messages).includes('条目甲'));
+    assert.equal(f.handlers.get('wi-activated')?.size ?? 0, 0, 'listener removed');
 });

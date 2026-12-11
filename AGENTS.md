@@ -32,10 +32,11 @@ SillyTavern（ST）扩展：把较早的聊天楼层整理成一份总结，存�
 7. **读到网页不能当成空存档**：`readStore()` 遇到 HTML 先用 `/api/files/verify` 核实文件真的不存在才返回 null，否则报错——把登录页当空存档会覆盖所有人的总结。
 8. **旧世界书只读一次**：`migrateLegacyBook()` 把旧书里的条目复制进存档（已有的 archiveId、带删除标记的不搬），记 `settings.legacyMigration`；旧书一个字节都不改。1.7 及更早存过「常驻开启」的条目，所以 `silenceLegacyEntries()` 在每次世界书扫描时把带本插件标记的条目从内存里拿掉（2.0.2）。列世界书失败算搬家失败。没搬到、又没副本的老聊天，`recoverFromLegacyBook()` 按 `archive.legacyBook` 去原来的书里找，找不到就标 `memoryLost.cause = 'legacy-missing'` 拦下，绝不静默归零。
 9. **原文核对先于调用模型**：总结前核对来源指纹，失配就停，不悄悄改写旧总结或楼层显隐。隐藏前 `verifySummaryInjection()` 做一次 dry run，确认正文出现在最终提示词里。
-10. **面板编辑**（`editCurrentMemory()`）：写一条 `manual-edit` 记录 + 可撤销的 `lastOperation`，同步副本和注入；基于过时正文的编辑拒绝保存。
-11. **兼容范围**：ST 1.14–1.18 和 TauriTavern。用到宿主新接口时走 `modules/host-api.js`，并在 `tests/host-contracts.mjs` 加对应的源码契约（文件接口、`setExtensionPrompt`、`registerMacro` 已有契约）。
-12. **加载中的聊天一个字都不写**（2.0.1）：酒馆开聊天时先清空再下载，下载完才盖 `integrity`。`chatStillLoading()` 为真时 `ensureArchive()` 返回 null；所有元数据保存只能走 `saveChatMetadata()` / `saveChatMetadataSoon()`，别直接调 `context.saveMetadata` 或 `saveMetadataDebounced`。否则会把整份聊天覆盖成空壳。
-13. 不在设置、日志、存档里存密钥或连接地址；外部线路的连接信息只在内存里。
+10. **总结请求由插件自己拼**（2.1，结构是咩咩定的）：`modules/summary-request.js`——system「【任务说明】+`SUMMARY_TASK_INSTRUCTION`+以下是所需资料：」→（`settings.summaryWorldInfo` 时）【世界书】→ `visibleHistory()` 原轮次（跳过 is_system，酒馆正则按 isPrompt/depth 跑）→【历史大总结】→ user「总结模板：…【资料结束】…」。分段 / 合并 / 压缩用 `sourceRequestText()` 同样布局的一条消息，资料标【资料段 N · 名字】。经 `requestMainApiSummary(..., { messages })` 在 `onMainApiRequest` 整份替换宿主组装的 messages，预设和其他插件注入不会带上；旧的原文覆盖核对、指令位置注入对这条路不再生效。token 由 `addRunTokens()` 累加，提交时写 `archive.lastRunTokens` 并提示。
+11. **面板编辑**（`editCurrentMemory()`）：写一条 `manual-edit` 记录 + 可撤销的 `lastOperation`，同步副本和注入；基于过时正文的编辑拒绝保存。
+12. **兼容范围**：ST 1.14–1.18 和 TauriTavern。用到宿主新接口时走 `modules/host-api.js`，并在 `tests/host-contracts.mjs` 加对应的源码契约（文件接口、`setExtensionPrompt`、`registerMacro` 已有契约）。
+13. **加载中的聊天一个字都不写**（2.0.1）：酒馆开聊天时先清空再下载，下载完才盖 `integrity`。`chatStillLoading()` 为真时 `ensureArchive()` 返回 null；所有元数据保存只能走 `saveChatMetadata()` / `saveChatMetadataSoon()`，别直接调 `context.saveMetadata` 或 `saveMetadataDebounced`。否则会把整份聊天覆盖成空壳。
+14. 不在设置、日志、存档里存密钥或连接地址；外部线路的连接信息只在内存里。
 
 ## 改动流程
 
