@@ -17,7 +17,7 @@ SillyTavern（ST）扩展：把较早的聊天楼层整理成一份总结，存�
 ## 环境与命令
 
 - Node.js 22（已验证）。不需要 `npm install`。
-- `npm test`：语法检查 + 全部回归（2.0.1 时 412 项）。宿主契约测试没有 `output/hosts/` 时会标为 skipped。
+- `npm test`：语法检查 + 全部回归（2.2.0 时 408 项）。宿主契约测试没有 `output/hosts/` 时会标为 skipped。
 - `npm run hosts`：拉取 ST 1.14–1.18、TauriTavern 2.3.0 / Canary 的固定源码，之后 `npm test` 就不再跳过。
 - `npm run smoke`：打开 `http://127.0.0.1:8786` 的模拟酒馆（`?host=1.14`、`?host=tauri` 切换宿主），用 Playwright 点界面、截图。它不是真实酒馆，不能证明真机行为。
 
@@ -32,7 +32,7 @@ SillyTavern（ST）扩展：把较早的聊天楼层整理成一份总结，存�
 7. **读到网页不能当成空存档**：`readStore()` 遇到 HTML 先用 `/api/files/verify` 核实文件真的不存在才返回 null，否则报错——把登录页当空存档会覆盖所有人的总结。
 8. **旧世界书只读一次**：`migrateLegacyBook()` 把旧书里的条目复制进存档（已有的 archiveId、带删除标记的不搬），记 `settings.legacyMigration`；旧书一个字节都不改。1.7 及更早存过「常驻开启」的条目，所以 `silenceLegacyEntries()` 在每次世界书扫描时把带本插件标记的条目从内存里拿掉（2.0.2）。列世界书失败算搬家失败。没搬到、又没副本的老聊天，`recoverFromLegacyBook()` 按 `archive.legacyBook` 去原来的书里找，找不到就标 `memoryLost.cause = 'legacy-missing'` 拦下，绝不静默归零。
 9. **原文核对先于调用模型**：总结前核对来源指纹，失配就停，不悄悄改写旧总结或楼层显隐。隐藏前 `verifySummaryInjection()` 做一次 dry run，确认正文出现在最终提示词里。
-10. **总结请求由插件自己拼**（2.1，结构是咩咩定的）：`modules/summary-request.js`——system「【任务说明】+`SUMMARY_TASK_INSTRUCTION`+以下是所需资料：」→（`settings.summaryWorldInfo` 时）【世界书】→ `visibleHistory()` 原轮次（跳过 is_system，酒馆正则按 isPrompt/depth 跑）→【历史大总结】→ user「总结模板：…【资料结束】…」。分段 / 合并 / 压缩用 `sourceRequestText()` 同样布局的一条消息，资料标【资料段 N · 名字】。经 `requestMainApiSummary(..., { messages })` 在 `onMainApiRequest` 整份替换宿主组装的 messages，预设和其他插件注入不会带上；旧的原文覆盖核对、指令位置注入对这条路不再生效。token 由 `addRunTokens()` 累加，提交时写 `archive.lastRunTokens` 并提示。
+10. **总结请求由插件自己拼**（2.1，结构是咩咩定的）：`modules/summary-request.js`——system「【任务说明】+`SUMMARY_TASK_INSTRUCTION`+以下是所需资料：」→（`settings.summaryWorldInfo` 时）【世界书】→ `visibleHistory()` 原轮次（跳过 is_system，酒馆正则按 isPrompt/depth 跑）→【历史大总结】→ user「总结模板：…【资料结束】…」。分段 / 合并 / 压缩用 `sourceRequestText()` 同样布局的一条消息，资料标【资料段 N · 名字】。经 `requestMainApiSummary(..., { messages })` 在 `onMainApiRequest` 整份替换宿主组装的 messages，预设和其他插件注入不会带上；旧的原文覆盖核对、指令位置注入对这条路不再生效。token 由 `addRunTokens()` 累加，提交时写 `archive.lastRunTokens` 并提示。一次发完还是分段由 `generateSummaryJob({ nativeText })` 按实际要发的整份请求（`flattenRequest(buildDirectRequest(...))`）判断，不能只量新增楼层（2.2）。世界书默认发送（2.2），`settings.summaryWorldInfoDefault = 2` 标记已把 2.1.0 存的 false 翻过一次；首页 `.als-home-world-info` 与设置页 `.als-summary-world-info` 是同一个设置。记录页每行和合计的 token 来自 `summarySize()`（按正文摘要缓存）。
 11. **面板编辑**（`editCurrentMemory()`）：写一条 `manual-edit` 记录 + 可撤销的 `lastOperation`，同步副本和注入；基于过时正文的编辑拒绝保存。
 12. **兼容范围**：ST 1.14–1.18 和 TauriTavern。用到宿主新接口时走 `modules/host-api.js`，并在 `tests/host-contracts.mjs` 加对应的源码契约（文件接口、`setExtensionPrompt`、`registerMacro` 已有契约）。
 13. **加载中的聊天一个字都不写**（2.0.1）：酒馆开聊天时先清空再下载，下载完才盖 `integrity`。`chatStillLoading()` 为真时 `ensureArchive()` 返回 null；所有元数据保存只能走 `saveChatMetadata()` / `saveChatMetadataSoon()`，别直接调 `context.saveMetadata` 或 `saveMetadataDebounced`。否则会把整份聊天覆盖成空壳。

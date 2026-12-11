@@ -4591,8 +4591,8 @@ test('2.1: a summary request is task head + visible turns + saved summary + temp
     assert.ok(f.context.chatMetadata.auto_large_summary.lastRunTokens.input > 0);
 });
 
-for (const on of [false, true]) test(`2.1: world info in a summary request is ${on ? 'sent after the task head when chosen' : 'left out by default'}`, async () => {
-    const f = await fixture({ autoEnabled: false, streamSummary: false, summaryWorldInfo: on });
+for (const on of [false, true]) test(`2.1: world info in a summary request is ${on ? 'sent after the task head' : 'left out when switched off'}`, async () => {
+    const f = await fixture({ autoEnabled: false, streamSummary: false, summaryWorldInfo: on, summaryWorldInfoDefault: 2 });
     f.prepareSummary({ nativeRequest: true });
     f.context.mainApi = 'openai';
     f.context.chatCompletionSettings = { prompts: [{ identifier: 'main', content: '预设头部' }] };
@@ -4619,4 +4619,24 @@ for (const on of [false, true]) test(`2.1: world info in a summary request is ${
     if (on) assert.equal(sent.messages[1].content, '【世界书】\n条目甲\n\n条目乙');
     else assert.ok(!JSON.stringify(sent.messages).includes('条目甲'));
     assert.equal(f.handlers.get('wi-activated')?.size ?? 0, 0, 'listener removed');
+});
+
+test('2.2: world info is sent by default; the "off" saved by 2.1.0 is switched on once, a later choice is kept', async () => {
+    assert.equal((await fixture({})).api.state().settings.summaryWorldInfo, true);
+    const upgraded = await fixture({ summaryWorldInfo: false });
+    assert.equal(upgraded.api.state().settings.summaryWorldInfo, true);
+    assert.equal(upgraded.api.state().settings.summaryWorldInfoDefault, 2);
+    assert.equal((await fixture({ summaryWorldInfo: false, summaryWorldInfoDefault: 2 })).api.state().settings.summaryWorldInfo, false);
+});
+
+test('2.2: summary sizes for the records list count tokens once per text and fall back to characters honestly', async () => {
+    const f = await fixture({ autoEnabled: false });
+    let calls = 0;
+    f.sandbox.__fixtures.counter = { getTokenCountAsync: async text => { calls++; return String(text).length * 2; } };
+    const size = await f.api.evaluate("summarySize(__fixtures.counter, '大总结正文')");
+    assert.equal(size.tokens, 10);
+    await f.api.evaluate("summarySize(__fixtures.counter, '大总结正文')");
+    assert.equal(calls, 1, 'cached by content');
+    assert.equal(f.api.evaluate('sizeText')({ tokens: 12345, estimated: false }), '12,345 token');
+    assert.equal(f.api.evaluate('sizeText')({ tokens: 80, estimated: true }), '约 80 字');
 });

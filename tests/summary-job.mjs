@@ -151,3 +151,36 @@ test('idle watchdog can be refreshed and disposed, and fires only on silent requ
     const error = await new Promise(resolve => createIdleWatchdog(resolve, 10));
     assert.equal(error.name, 'TimeoutError');
 });
+
+test('2.2: the one-shot request is judged by what it really sends; too big falls back to segments that keep every new floor', async () => {
+    const job = newJob();
+    let native = 0;
+    const sent = [];
+    const opts = { ...options(job), budget: 1000, nativeText: 'x'.repeat(5000),
+        nativeGenerate: async () => { native++; return 'one shot'; },
+        generate: async prompt => { sent.push(prompt); return `段 ${sent.length}`; } };
+    const result = await generateSummaryJob(opts);
+    assert.equal(native, 0, 'the visible history alone is over budget, so no one-shot request');
+    assert.equal(job.segmented, true);
+    for (const source of opts.sources) assert.ok(sent.join('\n').includes(source.text), `${source.label} reached a request`);
+    assert.equal(result, sent.map((_, index) => `段 ${index + 1}`).join('\n\n'), 'every segment result is kept');
+    const small = newJob();
+    assert.equal(await generateSummaryJob({ ...options(small), budget: 100000, nativeText: 'short', nativeGenerate: async () => 'one shot' }), 'one shot');
+});
+
+test('2.2: merged and combined incremental runs carry every segment result and the old summary into the merge', async () => {
+    for (const merge of [true, false]) {
+        const job = newJob();
+        const merged = [];
+        const opts = { ...options(job), merge, combineNewSegments: !merge, background: merge ? 'OLD' : '', budget: 400,
+            promptFor: (text, merging) => `${merging ? 'MERGE' : 'SUMMARY'}\n${text}`,
+            generate: async prompt => {
+                if (prompt.startsWith('MERGE')) { merged.push(prompt); return 'final'; }
+                return [...prompt.matchAll(/第 (\d+) 层/g)].map(match => `R${match[1]}`).join(' ');
+            } };
+        assert.equal(await generateSummaryJob(opts), 'final');
+        const input = merged.join('\n');
+        for (const index of [0, 3, 6, 9, 12]) assert.ok(input.includes(`R${index}`), `segment ${index} reached the merge`);
+        if (merge) assert.ok(input.includes('OLD'), 'old summary reached the merge');
+    }
+});

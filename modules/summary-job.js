@@ -93,7 +93,7 @@ export async function splitSummarySources(sources, fits, check = () => {}) {
 // Cache only complete, validated responses. Partial streams stay in the existing
 // draft store. Retrying save or a later segment never regenerates earlier steps.
 export async function generateSummaryJob({ job, sources, background = '', merge, combineNewSegments = false, promptFor, count,
-    budget, generate, nativeGenerate, save, check = () => {}, progress = () => {} }) {
+    budget, generate, nativeGenerate, nativeText = null, save, check = () => {}, progress = () => {} }) {
     if (job.result) return job.result;
     const counts = new Map();
     const fits = async (text, merging = false) => {
@@ -122,8 +122,19 @@ export async function generateSummaryJob({ job, sources, background = '', merge,
     const all = sources.map(source => `【${source.label}】\n${source.text}`).join('\n\n');
     // Avoid tokenizer calls on small ordinary summaries. UTF-8 byte length is
     // bounded by three bytes per UTF-16 code unit (including surrogate pairs).
-    const small = (all.length + background.length + promptFor('').length) * 3 <= budget;
-    if (nativeGenerate && (small || await fits(background + '\n\n' + all))) {
+    // nativeText is what the one-shot request really sends (for a summary: every
+    // visible floor, not only the new ones), so the fit is decided on it.
+    const directFits = async () => {
+        if (typeof nativeText !== 'string') return fits(background + '\n\n' + all);
+        check();
+        const tokens = await count(nativeText);
+        check();
+        if (!Number.isFinite(tokens) || tokens < 0) throw new Error('无法计算分段输入长度，请检查 tokenizer。');
+        return tokens <= budget;
+    };
+    const small = (typeof nativeText === 'string' ? nativeText.length
+        : all.length + background.length + promptFor('').length) * 3 <= budget;
+    if (nativeGenerate && (small || await directFits())) {
         job.result = await complete(job.signature, '生成总结', true);
     } else {
         job.segmented = true;

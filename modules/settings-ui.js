@@ -76,6 +76,7 @@ export function settingsMarkup(version) {
                 <div><dt>保留原文</dt><dd class="als-runtime-keep"></dd></div>
                 <div><dt>总结使用的 API</dt><dd class="als-runtime-api"></dd></div>
               </dl>
+              <label class="als-switch als-switch-row als-world-info-home"><span><strong>发送世界书</strong><small>总结时带上这次激活的世界书条目，放在任务说明后面。</small></span><input class="als-home-world-info" type="checkbox" aria-label="发送世界书"><span class="als-switch-track" aria-hidden="true"></span></label>
               <div class="als-gemini-home" role="group" aria-label="Gemini 总结选项" hidden>
                 <label class="als-switch als-switch-row"><span><strong>Gemini 抗外审</strong><small class="als-gemini-state"></small></span><input class="als-gemini-input" type="checkbox" aria-label="Gemini 抗外审"><span class="als-switch-track" aria-hidden="true"></span></label>
                 <label class="als-switch als-switch-row"><span><strong>Gemini 抗截断</strong><small>等待完整总结，期间不显示实时正文。</small></span><input class="als-gemini-output" type="checkbox" aria-label="Gemini 抗截断"><span class="als-switch-track" aria-hidden="true"></span></label>
@@ -152,7 +153,7 @@ export function settingsMarkup(version) {
               <label class="als-field">大总结放在哪里<select class="text_pole als-memory-position"><option value="auto">自动（默认）</option><option value="top">聊天记录最前面</option><option value="depth">聊天记录里的指定深度（@D）</option></select></label>
               <p class="als-help als-memory-position-help"></p>
               <div class="als-grid als-memory-depth-fields" hidden><label class="als-field">插入深度<input class="text_pole als-depth" type="number" min="0" max="9999" step="1"></label><label class="als-field">记忆角色<select class="text_pole als-memory-role"><option value="0">system（系统）</option><option value="1">user（用户）</option><option value="2">assistant（助手）</option></select></label></div>
-              <label class="checkbox_label als-field"><input type="checkbox" class="als-summary-world-info"> 大总结也发送世界书（默认不发；勾上后带上这次总结时激活的条目，放在【任务说明】后面、聊天记录前面）</label>
+              <label class="checkbox_label als-field"><input type="checkbox" class="als-summary-world-info"> 大总结也发送世界书（默认发送，首页也能一键开关；带上这次总结时激活的条目，放在【任务说明】后面、聊天记录前面）</label>
               <div hidden><label class="als-field">总结指令模式<select class="text_pole als-instruction-position"><option value="tail">独立总结任务（默认）</option><option value="before">角色定义之前（↑ Char）</option><option value="after">角色定义之后（↓ Char）</option><option value="depth">聊天深度（@D）</option></select></label>
               <div class="als-grid"><label class="als-field als-instruction-depth-field" hidden>指令深度<input class="text_pole als-instruction-depth" type="number" min="0" max="10000" step="1"></label><label class="als-field als-instruction-role-field" hidden>指令角色<select class="text_pole als-instruction-role"><option value="0">system（系统）</option><option value="1">user（用户）</option><option value="2">assistant（助手）</option></select></label></div></div>
               <p class="als-help">总结指令模式决定「生成总结时」任务指令放在哪；上面的记忆位置决定「保存后的总结」平时放在哪。</p>

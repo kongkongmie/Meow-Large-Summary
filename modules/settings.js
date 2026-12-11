@@ -241,8 +241,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
     geminiShieldInput: null,
     geminiShieldOutput: false,
     threshold: 80000,
-    // 2.1：大总结请求要不要带上本次激活的世界书，默认不带
-    summaryWorldInfo: false,
+    // 2.1：大总结请求要不要带上本次激活的世界书；2.2 起默认带
+    summaryWorldInfo: true,
     keepRecent: 8,
     // 2.0 起不再用世界书；这个名字只用来找旧书做一次性搬家
     worldBookName: '喵喵大总结世界书',

@@ -21,7 +21,7 @@ import { createSummaryJobStore, generateSummaryJob, summaryConnectionSignature }
 
 const MODULE_NAME = 'auto_large_summary';
 const ENTRY_MARKER = 'auto_large_summary';
-const EXTENSION_VERSION = '2.1.0';
+const EXTENSION_VERSION = '2.2.0';
 const SECONDARY_MAX_TOKENS = 65536;
 const SUMMARY_INJECTION_ID = 'meow_large_summary_instruction';
 // 2.0: the saved memory is injected by the extension itself (no world book).
@@ -1332,6 +1332,13 @@ function getSettings() {
     if (typeof settings.streamSummary !== 'boolean') settings.streamSummary = true;
     if (typeof settings.geminiShieldInput !== 'boolean') settings.geminiShieldInput = DEFAULT_SETTINGS.geminiShieldInput;
     if (typeof settings.geminiShieldOutput !== 'boolean') settings.geminiShieldOutput = DEFAULT_SETTINGS.geminiShieldOutput;
+    // 2.2: sending world info became the default. The "off" saved by 2.1.0 was
+    // that version's default, not a choice, so it is switched on once.
+    if (settings.summaryWorldInfoDefault !== 2) {
+        settings.summaryWorldInfo = true;
+        settings.summaryWorldInfoDefault = 2;
+    }
+    settings.summaryWorldInfo = Boolean(settings.summaryWorldInfo);
     if (!['main', 'secondary', 'external'].includes(settings.apiMode)) settings.apiMode = 'main';
     for (const key of ['secondaryUrl', 'secondaryKey', 'secondaryModel']) {
         if (typeof settings[key] !== 'string') settings[key] = '';
@@ -2778,6 +2785,9 @@ async function generateResumableSummary(context, { archiveId, sourceChat, source
     const promptFor = (source, merging = false) => sourceTaskPrompt(operation === 'compress'
         ? compressTask(compressTarget, merging ? '整合各段压缩结果' : '')
         : merging ? mergeTask : '整理本段全部资料，后续还会处理其他段；不要推测本段之外的事件', template, source);
+    const directRequest = operation === 'summary'
+        ? buildDirectRequest({ history, memory: background, template: prompt })
+        : buildSourceRequest({ prompt });
     let summary = await generateSummaryJob({ job, sources, background: MERGE_ONLY.has(operation) ? '' : background,
         merge: mode === 'merged', combineNewSegments, promptFor, count, budget, check, save: saveSummaryJob,
         progress: part => { activeRun.part = part; activeRun.stream = null; syncTaskState(); },
@@ -2785,9 +2795,8 @@ async function generateResumableSummary(context, { archiveId, sourceChat, source
         // Appended messages after a stop belong to the next task. The resumed
         // task uses its original source range, rather than the live full prompt.
         nativeGenerate: job.segmented || context.chat.length !== sourceChat.length ? null
-            : () => sendBuilt(operation === 'summary'
-                ? buildDirectRequest({ history, memory: background, template: prompt })
-                : buildSourceRequest({ prompt })),
+            : () => sendBuilt(directRequest),
+        nativeText: operation === 'summary' ? flattenRequest(directRequest) : null,
     });
     if (operation === 'compress') {
         let measurement = await countSummaryTokens(context, summary);
@@ -3938,6 +3947,19 @@ async function deleteSummarySelection({ roundOnly = false, selection = selectedS
     }
 }
 
+const summarySizeCache = new Map();
+async function summarySize(context, content) {
+    const text = String(content ?? '');
+    const key = textDigest(text);
+    if (!summarySizeCache.has(key)) {
+        if (summarySizeCache.size > 500) summarySizeCache.clear();
+        summarySizeCache.set(key, await countSummaryTokens(context ?? {}, text));
+    }
+    return summarySizeCache.get(key);
+}
+
+const sizeText = size => size ? `${size.estimated ? '约 ' : ''}${size.tokens.toLocaleString('zh-CN')} ${size.estimated ? '字' : 'token'}` : '';
+
 async function renderDirectory({ reload = true } = {}) {
     if (!ui || !settings) return;
     const request = ++directoryRequest;
@@ -3986,7 +4008,14 @@ async function renderDirectory({ reload = true } = {}) {
     cards.sort((a, b) => Number(b.key === current?.cardKey) - Number(a.key === current?.cardKey));
     const totalPages = Math.max(1, Math.ceil(cards.length / DIRECTORY_PAGE_SIZE));
     directoryPage = Math.min(Math.max(0, directoryPage), totalPages - 1);
-    ui.querySelector('.als-directory-count').textContent = `${cards.length} 个角色 · ${cards.reduce((sum, card) => sum + card.rows.length, 0)} 个存档`;
+    // 2.2: every archive shows how much its summary takes, plus the total.
+    const sizes = new Map();
+    const context = getContext();
+    for (const card of cards) for (const row of card.rows) sizes.set(row.entry.uid, await summarySize(context, row.entry.content));
+    if (request !== directoryRequest) return;
+    const listed = [...sizes.values()];
+    const total = { tokens: listed.reduce((sum, size) => sum + size.tokens, 0), estimated: listed.some(size => size.estimated) };
+    ui.querySelector('.als-directory-count').textContent = `${cards.length} 个角色 · ${cards.reduce((sum, card) => sum + card.rows.length, 0)} 个存档${listed.length ? ` · 合计${total.estimated ? '' : ' '}${sizeText(total)}` : ''}`;
     ui.querySelector('.als-page-label').textContent = `${directoryPage + 1} / ${totalPages}`;
     ui.querySelector('.als-page-prev').disabled = directoryPage === 0;
     ui.querySelector('.als-page-next').disabled = directoryPage >= totalPages - 1;
@@ -4017,6 +4046,7 @@ async function renderDirectory({ reload = true } = {}) {
             const name = createElement('span', 'als-archive-name', row.meta.chatName);
             const metadata = createElement('span', 'als-archive-meta');
             metadata.append(createElement('span', '', `${archiveRecords(row.entry).length} 次记录`));
+            metadata.append(createElement('span', 'als-archive-tokens', sizeText(sizes.get(row.entry.uid))));
             if (row.meta.archiveId === getContext()?.chatMetadata?.[MODULE_NAME]?.archiveId) metadata.append(createElement('span', 'als-archive-current', '当前存档'));
             const date = new Date(row.meta.updatedAt ?? row.meta.createdAt);
             if (Number.isFinite(date.getTime())) metadata.append(createElement('span', '', date.toLocaleDateString('zh-CN')));
@@ -4477,6 +4507,11 @@ function syncActionState() {
     const mainLabel = { custom: '自定义连接', openai: 'OpenAI', claude: 'Claude', openrouter: 'OpenRouter' }[mainProvider] ?? mainProvider;
     setUiText('.als-runtime-api', settings.apiMode === 'external' ? `外部线路 · ${externalRouteDisplay?.label ?? externalRoute?.label ?? '未就绪'}` : settings.apiMode === 'secondary'
         ? `副 API · ${settings.secondaryModel || 'OpenAI 兼容接口'}` : mainLabel ? `主 API · ${mainLabel}` : '主 API · 跟随酒馆连接');
+    const worldInfoToggle = ui.querySelector('.als-home-world-info');
+    if (worldInfoToggle) {
+        worldInfoToggle.checked = Boolean(settings.summaryWorldInfo);
+        worldInfoToggle.disabled = !settings.enabled || Boolean(sendLockDepth);
+    }
     const shieldGroup = ui.querySelector('.als-gemini-home');
     if (shieldGroup) {
         const connection = settings.apiMode === 'external' ? externalRouteDisplay?.connection : settings.apiMode === 'secondary' ? { chat_completion_source: 'custom', model: settings.secondaryModel }
@@ -4792,7 +4827,7 @@ async function renderSettings() {
     ui.querySelector('.als-enabled').addEventListener('change', event => applyEnabledState(event.target.checked));
     bindInput('.als-auto-enabled', 'autoEnabled', Boolean);
     bindInput('.als-stream-summary', 'streamSummary', Boolean);
-    for (const [selector, key] of [['.als-gemini-input', 'geminiShieldInput'], ['.als-gemini-output', 'geminiShieldOutput']]) {
+    for (const [selector, key] of [['.als-gemini-input', 'geminiShieldInput'], ['.als-gemini-output', 'geminiShieldOutput'], ['.als-home-world-info', 'summaryWorldInfo']]) {
         const control = ui.querySelector(selector);
         control.addEventListener('change', async () => {
             if (!settings.enabled || sendLockDepth) { syncActionState(); return; }
@@ -4802,6 +4837,8 @@ async function renderSettings() {
             try {
                 await persistSettingsNow();
                 settingsDraft[key] = settings[key];
+                const mirror = key === 'summaryWorldInfo' ? ui.querySelector('.als-summary-world-info') : null;
+                if (mirror) mirror.checked = settings[key];
             } catch (error) {
                 settings[key] = previous;
                 notify('error', `${control.getAttribute('aria-label')}未保存：${error.message}`);
